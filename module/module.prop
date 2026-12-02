@@ -1,0 +1,6 @@
+id=vpnhotspot_ksu
+name=VPN Hotspot (Go)
+version=v1.0.0
+versionCode=100
+author=ruiRun0916
+description=Persistent Go root daemon to share VPN (Clash/sing-box/v2rayNG/WireGuard) over Wi-Fi/USB/BT hotspot without background kills. Netlink event-driven, Fake-IP DNS compatible, with KernelSU WebUI.
