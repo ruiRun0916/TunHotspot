@@ -6,10 +6,10 @@
 
 彻底解决手机端 VPN 热点 App 后台被杀导致热点断网、代理共享失效的问题
 
-[![Build](https://github.com/ruiRun0916/VPNHotspot-/actions/workflows/build.yml/badge.svg)](https://github.com/ruiRun0916/VPNHotspot-/actions/workflows/build.yml)
-[![Release](https://img.shields.io/github/v/release/ruiRun0916/VPNHotspot-?label=Release&color=2563eb)](https://github.com/ruiRun0916/VPNHotspot-/releases/latest)
+[![Build](https://github.com/ruiRun0916/TunHotspot/actions/workflows/build.yml/badge.svg)](https://github.com/ruiRun0916/TunHotspot/actions/workflows/build.yml)
+[![Release](https://img.shields.io/github/v/release/ruiRun0916/TunHotspot?label=Release&color=2563eb)](https://github.com/ruiRun0916/TunHotspot/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Static%20musl-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Android](https://img.shields.io/badge/Android-10--17-3DDC84?logo=android&logoColor=white)](https://github.com/ruiRun0916/VPNHotspot-/releases)
+[![Android](https://img.shields.io/badge/Android-10--17-3DDC84?logo=android&logoColor=white)](https://github.com/ruiRun0916/TunHotspot/releases)
 [![KernelSU](https://img.shields.io/badge/Root-KernelSU%20%7C%20APatch%20%7C%20Magisk-6750A4)](https://github.com/tiann/KernelSU)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
@@ -103,8 +103,8 @@
 ## 📦 安装与升级
 
 ### 1. 下载模块包
-- **正式版下载**：前往本仓库 [Releases 页面](https://github.com/ruiRun0916/VPNHotspot-/releases/latest) 下载最新的 `vpnhotspot-ksu-v*.zip`。
-- **最新构建包**：也可在 [GitHub Actions](https://github.com/ruiRun0916/VPNHotspot-/actions/workflows/build.yml) 的构建产物中下载。
+- **正式版下载**：前往本仓库 [Releases 页面](https://github.com/ruiRun0916/TunHotspot/releases/latest) 下载最新的 `vpnhotspot-ksu-v*.zip`。
+- **最新构建包**：也可在 [GitHub Actions](https://github.com/ruiRun0916/TunHotspot/actions/workflows/build.yml) 的构建产物中下载。
 
 ### 2. 刷入步骤
 1. 打开 **KernelSU / KernelSU-Next / APatch / Magisk** 管理器。
