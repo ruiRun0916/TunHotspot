@@ -1,17 +1,17 @@
 VERSION ?= $(shell grep '^version=' module/module.prop | cut -d= -f2)
 
-.PHONY: all test vet build clean
+.PHONY: all test check build clean
 
 all: test build
 
 test:
-	go test -race -v ./...
+	cargo test
 
-vet:
-	go vet ./...
+check:
+	cargo check --all-targets
 
 build:
 	VERSION=$(VERSION) bash scripts/build.sh
 
 clean:
-	rm -rf dist/
+	rm -rf dist/ target/

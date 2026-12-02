@@ -1,0 +1,28 @@
+[package]
+name = "vpnhotspotd"
+version = "2.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Persistent zero-GC Rust KernelSU daemon for sharing VPN over Android hotspot"
+
+[[bin]]
+name = "vpnhotspotd"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+libc = "0.2"
+regex-lite = "0.1"
+rtnetlink = { version = "0.24", default-features = false, features = ["tokio_socket"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,9 +1,10 @@
+/target/
 /dist/
 /bin/
 *.zip
 *.log
 *.pid
 *.sock
-*.lock
+daemon.lock
 /vpnhotspotd
 /vpnhotspotd-*

@@ -3,19 +3,31 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <title>VPN Hotspot (Go)</title>
+  <title>VPN Hotspot</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <div class="app">
     <header class="topbar">
-      <div class="topbar-title">
-        <h1>VPN Hotspot</h1>
-        <span id="version-badge" class="badge badge-muted">Go · KSU</span>
+      <div class="topbar-left">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12.55a11 11 0 0 1 14.08 0" />
+            <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
+            <circle cx="12" cy="19.5" r="1.2" fill="currentColor" stroke="none" />
+          </svg>
+        </div>
+        <div class="topbar-titles">
+          <h1>VPN Hotspot</h1>
+          <div id="version-badge" class="sub-badge">Rust · KSU</div>
+        </div>
       </div>
-      <div class="topbar-actions">
-        <button id="btn-refresh" class="icon-btn" title="刷新状态" aria-label="刷新状态">↻</button>
-      </div>
+      <button id="btn-refresh" class="icon-btn" title="刷新状态" aria-label="刷新状态">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <polyline points="21 3 21 9 15 9" />
+        </svg>
+      </button>
     </header>
 
     <main class="content">
@@ -23,65 +35,76 @@
       <section id="tab-dashboard" class="tab-panel active">
         <div id="alert-banner" class="alert hidden"></div>
 
-        <div class="card hero-card">
-          <div class="hero-row">
+        <div id="hero-card" class="card hero-card tone-neutral">
+          <div class="hero-top">
             <div class="hero-info">
               <div class="hero-status-line">
                 <span id="status-dot" class="dot dot-gray"></span>
                 <span id="hero-mode" class="hero-mode">正在读取状态…</span>
               </div>
-              <div id="hero-meta" class="muted small">守护进程检查中</div>
+              <div id="hero-meta" class="hero-meta">检查 Root 守护进程中</div>
             </div>
             <label class="switch" aria-label="启用 VPN 热点">
               <input type="checkbox" id="master-toggle" />
               <span class="slider"></span>
             </label>
           </div>
-          <div class="hero-buttons">
-            <button id="btn-start-stop" class="btn btn-secondary">启动守护进程</button>
-            <button id="btn-restart" class="btn btn-secondary">重启</button>
-            <button id="btn-clean" class="btn btn-danger-outline">清理规则</button>
+          <div class="hero-actions">
+            <button id="btn-start-stop" class="btn btn-tonal">启动进程</button>
+            <button id="btn-restart" class="btn btn-tonal">重启</button>
+            <button id="btn-clean" class="btn btn-danger-tonal">清理规则</button>
           </div>
         </div>
 
-        <div class="grid-2">
-          <div class="card stat-card">
-            <div class="stat-label">上游代理 (VPN)</div>
-            <div id="stat-vpn" class="stat-value">未检测到</div>
-            <div id="stat-vpn-sub" class="muted small">—</div>
+        <div class="metric-grid">
+          <div class="card metric-card">
+            <div class="metric-head">
+              <span class="metric-label">上游代理 (VPN)</span>
+              <span id="vpn-state-pill" class="pill pill-muted">未连接</span>
+            </div>
+            <div id="stat-vpn" class="metric-value mono">—</div>
+            <div id="stat-vpn-sub" class="metric-sub">打开代理 App 后自动接管</div>
           </div>
-          <div class="card stat-card">
-            <div class="stat-label">热点下游</div>
-            <div id="stat-hotspot" class="stat-value">未开启</div>
-            <div id="stat-hotspot-sub" class="muted small">—</div>
+
+          <div class="card metric-card">
+            <div class="metric-head">
+              <span class="metric-label">热点下游</span>
+              <span id="hotspot-state-pill" class="pill pill-muted">未开启</span>
+            </div>
+            <div id="stat-hotspot" class="metric-value mono">—</div>
+            <div id="stat-hotspot-sub" class="metric-sub">Wi-Fi / USB / 蓝牙共享</div>
           </div>
         </div>
 
         <div class="card">
           <div class="card-header">
-            <h2>路由与网络概览</h2>
-            <span id="ipv6-badge" class="badge badge-muted">IPv6: —</span>
+            <h2>网络与代理详情</h2>
+            <span id="ipv6-badge" class="pill pill-blue">IPv6 · block</span>
           </div>
+
           <div class="kv-list">
             <div class="kv-row">
-              <span class="muted">回退网络 (WAN)</span>
-              <span id="kv-fallback" class="mono">—</span>
+              <span class="kv-key">回退网络</span>
+              <span id="kv-fallback" class="kv-val mono">—</span>
             </div>
             <div class="kv-row">
-              <span class="muted">防泄漏断网</span>
-              <span id="kv-leak">—</span>
+              <span class="kv-key">断网策略</span>
+              <span id="kv-leak" class="kv-val">—</span>
             </div>
             <div class="kv-row">
-              <span class="muted">硬件加速状态</span>
-              <span id="kv-offload">—</span>
+              <span class="kv-key">硬件加速</span>
+              <span id="kv-offload" class="kv-val">—</span>
             </div>
             <div class="kv-row">
-              <span class="muted">DNS 代理查询</span>
-              <span id="kv-dns-stats" class="mono">0 次 (失败 0)</span>
+              <span class="kv-key">DNS 转发</span>
+              <span id="kv-dns-stats" class="kv-val mono">0 次 · 失败 0</span>
             </div>
-            <div class="kv-row">
-              <span class="muted">DNS 上游服务器</span>
-              <span id="kv-dns-servers" class="mono wrap">—</span>
+          </div>
+
+          <div class="dns-block">
+            <div class="dns-block-label">DNS 上游服务器</div>
+            <div id="kv-dns-servers" class="tag-wrap">
+              <span class="tag tag-muted">待上游就绪</span>
             </div>
           </div>
         </div>
@@ -89,9 +112,9 @@
         <div class="card">
           <div class="card-header">
             <h2>活跃热点接口</h2>
-            <span id="downstreams-count" class="badge badge-muted">0</span>
+            <span id="downstreams-count" class="pill pill-muted">0</span>
           </div>
-          <div id="downstreams-list" class="list-empty">当前没有开启的热点或共享接口</div>
+          <div id="downstreams-list" class="empty-state">当前未检测到开启的热点或共享接口</div>
         </div>
       </section>
 
@@ -99,18 +122,18 @@
       <section id="tab-clients" class="tab-panel">
         <div class="card">
           <div class="card-header">
-            <h2>已连接热点设备</h2>
-            <span id="clients-count" class="badge badge-muted">0</span>
+            <h2>已连接设备</h2>
+            <span id="clients-count" class="pill pill-muted">0</span>
           </div>
-          <div id="clients-list" class="list-empty">暂无热点客户端连接</div>
+          <div id="clients-list" class="empty-state">暂无热点客户端连接</div>
         </div>
 
         <div class="card">
           <div class="card-header">
             <h2>MAC 黑名单</h2>
-            <span id="blocked-count" class="badge badge-muted">0</span>
+            <span id="blocked-count" class="pill pill-muted">0</span>
           </div>
-          <div id="blocked-list" class="list-empty">黑名单为空</div>
+          <div id="blocked-list" class="empty-state">黑名单为空</div>
         </div>
       </section>
 
@@ -122,9 +145,9 @@
           </div>
 
           <div class="setting-row">
-            <div>
+            <div class="setting-text">
               <div class="setting-title">防泄漏断网 (Kill-Switch)</div>
-              <div class="muted small">开启后 VPN 断开时自动阻断热点上网；关闭时自动回退普通网络</div>
+              <div class="setting-desc">开启后 VPN 断开自动阻断热点上网；关闭时回退普通网络</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="cfg-leak" />
@@ -133,9 +156,9 @@
           </div>
 
           <div class="setting-row">
-            <div>
+            <div class="setting-text">
               <div class="setting-title">禁用热点硬件加速</div>
-              <div class="muted small">设置 tether_offload_disabled=1，防止高通/联发科 IPA 绕过 VPN 规则</div>
+              <div class="setting-desc">写入 tether_offload_disabled=1，防止 IPA/eBPF 绕过规则</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="cfg-offload" />
@@ -144,9 +167,9 @@
           </div>
 
           <div class="setting-row">
-            <div>
+            <div class="setting-text">
               <div class="setting-title">TCP MSS 钳制</div>
-              <div class="muted small">自动适配 WireGuard / TUN / OpenVPN 隧道 MTU，防止网页加载卡顿</div>
+              <div class="setting-desc">自动适配 WireGuard / TUN 隧道 MTU，减少网页卡顿</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="cfg-mss" />
@@ -155,12 +178,13 @@
           </div>
 
           <div class="field">
-            <label for="cfg-ipv6">IPv6 处理模式</label>
-            <select id="cfg-ipv6">
-              <option value="block">阻断 IPv6 (推荐，防止运营商 IPv6 绕过代理泄漏)</option>
-              <option value="nat66">IPv6 NAT66 共享 (需内核支持 ip6table_nat，不支持时回退阻断)</option>
-              <option value="system">保持系统默认 (不干预 IPv6)</option>
-            </select>
+            <label>IPv6 处理模式</label>
+            <div id="ipv6-segment" class="segment" role="radiogroup" aria-label="IPv6 模式">
+              <button type="button" class="seg-btn active" data-value="block">阻断防泄漏</button>
+              <button type="button" class="seg-btn" data-value="nat66">NAT66 共享</button>
+              <button type="button" class="seg-btn" data-value="system">系统默认</button>
+            </div>
+            <div id="ipv6-hint" class="field-hint">阻断下游 IPv6 与 RA 广播，防止运营商 IPv6 绕过代理泄漏</div>
           </div>
         </div>
 
@@ -170,9 +194,9 @@
           </div>
 
           <div class="setting-row">
-            <div>
+            <div class="setting-text">
               <div class="setting-title">启用内置 DNS 代理</div>
-              <div class="muted small">接管热点网关 53 端口并经由 VPN 转发，支持 Clash / sing-box Fake-IP</div>
+              <div class="setting-desc">接管热点网关 53 端口经由 VPN 转发，支持 Clash / sing-box</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="cfg-dns-enabled" />
@@ -181,9 +205,9 @@
           </div>
 
           <div class="setting-row">
-            <div>
+            <div class="setting-text">
               <div class="setting-title">劫持全部 53 端口 DNS</div>
-              <div class="muted small">同时劫持设备手动填写的外部 DNS（如 8.8.8.8），防止 DNS 泄漏</div>
+              <div class="setting-desc">连客户端手动填写的 8.8.8.8 等外部 DNS 也一并收拢</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="cfg-dns-hijack" />
@@ -192,8 +216,8 @@
           </div>
 
           <div class="field">
-            <label for="cfg-dns-upstream">自定义上游 DNS（逗号分隔，留空自动识别 VPN DNS）</label>
-            <input type="text" id="cfg-dns-upstream" placeholder="例如: 172.19.0.2:53, 1.1.1.1:53" />
+            <label for="cfg-dns-upstream">自定义上游 DNS（留空自动探测 VPN DNS）</label>
+            <input type="text" id="cfg-dns-upstream" placeholder="例如 172.19.0.2:53, 1.1.1.1:53" />
           </div>
 
           <div class="field">
@@ -202,7 +226,7 @@
           </div>
 
           <div class="field">
-            <label for="cfg-dns-timeout">DNS 超时时间 (毫秒)</label>
+            <label for="cfg-dns-timeout">查询超时 (毫秒)</label>
             <input type="number" id="cfg-dns-timeout" min="500" max="30000" step="100" />
           </div>
         </div>
@@ -211,79 +235,103 @@
           <div class="card-header">
             <h2>接口规则（留空全自动）</h2>
           </div>
-          <div class="muted small" style="margin-bottom: 10px;">
-            当前检测到的网络接口（点击可快速填入上游 VPN 列表）：
-          </div>
-          <div id="iface-chips" class="chips"></div>
+          <div class="field-hint" style="margin-bottom: 8px;">点击下方当前检测到的网卡，可快速填入/移除“自定义上游 VPN”：</div>
+          <div id="iface-chips" class="tag-wrap"></div>
 
           <div class="field">
-            <label for="cfg-upstreams">自定义上游 VPN 接口（支持通配符如 tun*, wg*）</label>
-            <input type="text" id="cfg-upstreams" placeholder="留空自动识别 tun*/wg*/Android VPN" />
+            <label for="cfg-upstreams">自定义上游 VPN 接口（支持通配符 tun*, wg*）</label>
+            <input type="text" id="cfg-upstreams" placeholder="留空自动识别 Android VPN 与隧道网卡" />
           </div>
 
           <div class="field">
             <label for="cfg-fallbacks">自定义回退网络接口</label>
-            <input type="text" id="cfg-fallbacks" placeholder="留空自动识别系统默认 Wi-Fi / 流量" />
+            <input type="text" id="cfg-fallbacks" placeholder="留空自动识别系统默认 Wi-Fi / 蜂窝网络" />
           </div>
 
           <div class="field">
             <label for="cfg-down-inc">额外纳入的热点下游接口</label>
-            <input type="text" id="cfg-down-inc" placeholder="例如: p2p-*, wlan1" />
+            <input type="text" id="cfg-down-inc" placeholder="例如 p2p-*, wlan1" />
           </div>
 
           <div class="field">
             <label for="cfg-down-exc">排除的热点下游接口</label>
-            <input type="text" id="cfg-down-exc" placeholder="例如: rndis0" />
+            <input type="text" id="cfg-down-exc" placeholder="例如 rndis0" />
           </div>
 
           <div class="field">
             <label for="cfg-loglevel">日志级别</label>
             <select id="cfg-loglevel">
-              <option value="info">info (默认)</option>
-              <option value="debug">debug (详细调试)</option>
-              <option value="warn">warn</option>
-              <option value="error">error</option>
+              <option value="info">info（默认）</option>
+              <option value="debug">debug（详细调试）</option>
+              <option value="warn">warn（仅警告与错误）</option>
+              <option value="error">error（仅错误）</option>
             </select>
           </div>
 
-          <div class="action-row">
+          <div class="save-bar">
             <button id="btn-save-cfg" class="btn btn-primary">保存并立即生效</button>
-            <button id="btn-reset-cfg" class="btn btn-secondary">恢复默认</button>
+            <button id="btn-reset-cfg" class="btn btn-tonal">恢复默认</button>
           </div>
         </div>
       </section>
 
       <!-- TAB 4: LOGS -->
       <section id="tab-logs" class="tab-panel">
-        <div class="card">
+        <div class="card log-card">
           <div class="card-header">
-            <h2>守护进程日志</h2>
+            <h2>运行日志</h2>
             <div class="inline-actions">
-              <button id="btn-reload-logs" class="btn btn-small btn-secondary">刷新</button>
-              <button id="btn-copy-logs" class="btn btn-small btn-secondary">复制</button>
+              <button id="btn-reload-logs" class="btn btn-small btn-tonal">刷新</button>
+              <button id="btn-copy-logs" class="btn btn-small btn-tonal">复制</button>
             </div>
           </div>
-          <pre id="logs-box" class="log-box">正在加载日志…</pre>
+          <div id="logs-box" class="log-box">正在加载日志…</div>
         </div>
       </section>
     </main>
 
-    <nav class="bottom-nav">
+    <nav class="bottom-nav" aria-label="主导航">
       <button class="nav-btn active" data-tab="dashboard">
-        <span class="nav-icon">◉</span>
-        <span>总览</span>
+        <span class="nav-pill">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7" rx="1.5" />
+            <rect x="14" y="3" width="7" height="7" rx="1.5" />
+            <rect x="3" y="14" width="7" height="7" rx="1.5" />
+            <rect x="14" y="14" width="7" height="7" rx="1.5" />
+          </svg>
+        </span>
+        <span class="nav-label">总览</span>
       </button>
+
       <button class="nav-btn" data-tab="clients">
-        <span class="nav-icon">☍</span>
-        <span>设备</span>
+        <span class="nav-pill">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5" y="2" width="14" height="20" rx="2.5" />
+            <line x1="12" y1="18" x2="12.01" y2="18" />
+          </svg>
+        </span>
+        <span class="nav-label">设备</span>
       </button>
+
       <button class="nav-btn" data-tab="settings">
-        <span class="nav-icon">⚙</span>
-        <span>配置</span>
+        <span class="nav-pill">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </span>
+        <span class="nav-label">配置</span>
       </button>
+
       <button class="nav-btn" data-tab="logs">
-        <span class="nav-icon">☰</span>
-        <span>日志</span>
+        <span class="nav-pill">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 6h16" />
+            <path d="M4 12h16" />
+            <path d="M4 18h10" />
+          </svg>
+        </span>
+        <span class="nav-label">日志</span>
       </button>
     </nav>
   </div>

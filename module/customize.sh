@@ -2,7 +2,7 @@
 SKIPUNZIP=0
 
 ui_print "========================================"
-ui_print "  VPN Hotspot (Go) - KernelSU Module"
+ui_print "  VPN Hotspot (Rust) - KernelSU Module"
 ui_print "========================================"
 
 BIN_DIR="$MODPATH/bin"
