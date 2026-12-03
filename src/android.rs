@@ -232,7 +232,7 @@ pub fn parse_dumpsys_connectivity(output: &str) -> ConnectivityInfo {
     for (i, line) in lines.iter().enumerate() {
         if line.contains("NetworkAgentInfo") {
             current_net_id = extract_net_id(&re_netid, line);
-            current_is_vpn = line.contains("VPN") || line.contains("TRANSPORT_VPN");
+            current_is_vpn = line_indicates_vpn(line);
         } else {
             if line.contains("netId=") || line.contains("NetId:") {
                 let nid = extract_net_id(&re_netid, line);
@@ -240,7 +240,9 @@ pub fn parse_dumpsys_connectivity(output: &str) -> ConnectivityInfo {
                     current_net_id = nid;
                 }
             }
-            if line.contains("Transports: VPN") || line.contains("TRANSPORT_VPN") {
+            if line.contains("NOT_VPN") {
+                current_is_vpn = false;
+            } else if line_indicates_vpn(line) {
                 current_is_vpn = true;
             }
         }
@@ -265,10 +267,8 @@ pub fn parse_dumpsys_connectivity(output: &str) -> ConnectivityInfo {
             }
         }
 
-        let line_is_vpn = current_is_vpn
-            || line.contains("VPN")
-            || line.contains("TRANSPORT_VPN")
-            || chunk.contains("TRANSPORT_VPN");
+        let line_is_vpn = !line.contains("NOT_VPN")
+            && (current_is_vpn || line_indicates_vpn(line) || line_indicates_vpn(&chunk));
         if line_is_vpn {
             info.vpn_interfaces.insert(iface.clone());
         }
@@ -366,6 +366,17 @@ pub fn parse_dumpsys_dnsresolver(output: &str, target_net_id: u32) -> Vec<String
     v4
 }
 
+fn line_indicates_vpn(s: &str) -> bool {
+    if s.contains("NOT_VPN") {
+        return false;
+    }
+    s.contains("TRANSPORT_VPN")
+        || s.contains("Transports: VPN")
+        || s.contains("Transports: CELLULAR|VPN")
+        || s.contains("Transports: WIFI|VPN")
+        || s.contains("ni{VPN[")
+}
+
 fn extract_net_id(re: &Regex, line: &str) -> u32 {
     if let Some(cap) = re.captures(line) {
         for idx in 1..cap.len() {
@@ -433,16 +444,18 @@ mod tests {
     #[test]
     fn parse_connectivity_detects_vpn_and_dns() {
         let fixture = r#"
-Active default network: 103
+Active default network: 121
 Current Networks:
-  NetworkAgentInfo{network{103}  handle{442381635597}  ni{MOBILE[] - CONNECTED} Score(60) lp{{InterfaceName: rmnet_data3 LinkAddresses: [ 10.1.2.3/24 ] DnsAddresses: [ /223.5.5.5 ] Domains: null MTU: 1500}}
-  NetworkAgentInfo{network{100}  handle{429496729600}  ni{MOBILE_IMS[] - CONNECTED} Score(50) lp{{InterfaceName: rmnet_data4 LinkAddresses: [ 10.9.8.7/24 ] DnsAddresses: [ ]}}
-  NetworkAgentInfo{network{107}  handle{463856472077}  ni{VPN[] - CONNECTED}
+  NetworkAgentInfo{network{121}  handle{520093696000}  ni{WIFI[] - CONNECTED} nc{[ Transports: WIFI Capabilities: NOT_METERED&INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED ]} lp{{InterfaceName: wlan0 LinkAddresses: [ 192.168.1.50/24 ] DnsAddresses: [ /192.168.1.1 ]}}
+  NetworkAgentInfo{network{103}  handle{442381635597}  ni{MOBILE[] - CONNECTED} nc{[ Transports: CELLULAR Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED ]} lp{{InterfaceName: rmnet_data3 LinkAddresses: [ 10.1.2.3/24 ] DnsAddresses: [ /223.5.5.5 ] Domains: null MTU: 1500}}
+  NetworkAgentInfo{network{100}  handle{429496729600}  ni{MOBILE_IMS[] - CONNECTED} nc{[ Transports: CELLULAR Capabilities: IMS&NOT_RESTRICTED&TRUSTED&NOT_VPN ]} lp{{InterfaceName: rmnet_data4 LinkAddresses: [ 10.9.8.7/24 ] DnsAddresses: [ ]}}
+  NetworkAgentInfo{network{107}  handle{463856472077}  ni{VPN[] - CONNECTED} nc{[ Transports: VPN Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED ]}
     netId=107
     LinkProperties: {InterfaceName: tun0 LinkAddresses: [ 172.19.0.1/30,fdfe:dcba:9876::1/126 ] DnsAddresses: [ /172.19.0.2, /fdfe:dcba:9876::2, /127.0.0.1 ] Domains: null MTU: 9000}
 "#;
         let info = parse_dumpsys_connectivity(fixture);
         assert!(info.vpn_interfaces.contains("tun0"));
+        assert!(!info.vpn_interfaces.contains("wlan0"));
         assert!(!info.vpn_interfaces.contains("rmnet_data4"));
         assert!(!info.vpn_interfaces.contains("rmnet_data3"));
 

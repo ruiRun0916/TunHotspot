@@ -114,7 +114,7 @@
     const rss = formatRSS(st.rss_kb);
     const rt = (st.runtime || 'rust').toUpperCase();
     document.getElementById('version-badge').textContent =
-      `${st.version || 'v2.0.1'} · ${rt}${rss ? ` · ${rss}` : ''}${st.android_sdk ? ` · SDK ${st.android_sdk}` : ''}`;
+      `${st.version || 'v2.0.2'} · ${rt}${rss ? ` · ${rss}` : ''}${st.android_sdk ? ` · SDK ${st.android_sdk}` : ''}`;
 
     const mi = modeInfo(st);
     const heroCard = document.getElementById('hero-card');

@@ -1,6 +1,6 @@
 id=vpnhotspot_ksu
 name=VPN Hotspot (Rust)
-version=v2.0.1
-versionCode=201
+version=v2.0.2
+versionCode=202
 author=ruiRun0916
 description=基于 Rust 单线程零 GC 的 Root 常驻 VPN 热点共享模块，彻底免杀后台。支持 Clash/sing-box/v2rayNG/WireGuard 等通过 Wi-Fi/USB/蓝牙热点共享，Netlink 零轮询事件驱动、兼容 Fake-IP DNS，内置 Material 3 KernelSU WebUI。

@@ -925,6 +925,8 @@ pub fn classify(
         for l in &raw.links {
             if !l.oper_up
                 || l.is_loopback
+                || is_ignored_iface_name(&l.name)
+                || is_physical_non_vpn_name(&l.name)
                 || seen_upstream.contains(&l.name)
                 || !confirmed_vpns.contains(&l.name)
             {
