@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -14,9 +14,25 @@ use tokio::task::JoinHandle;
 use tokio::time;
 
 use crate::android;
+use crate::config::DEFAULT_FAKE_IP_TTL;
 
 pub const RCODE_SERVFAIL: u8 = 2;
 const MAX_DNS_PACKET: usize = 65_535;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Route {
+    Tunnel,
+    Direct,
+}
+
+impl Route {
+    fn label(self) -> &'static str {
+        match self {
+            Route::Tunnel => "tunnel",
+            Route::Direct => "direct",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct UpstreamTarget {
@@ -50,19 +66,40 @@ pub struct ListenerPorts {
     pub tcp: u16,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DnsPorts {
+    pub tunnel: ListenerPorts,
+    pub direct: ListenerPorts,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct DnsStats {
     pub total_queries: u64,
     pub failed_queries: u64,
+    pub consecutive_failures: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub last_success_unix: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub upstream_interface: String,
     pub servers: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub direct_interface: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub direct_servers: Vec<String>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 struct SharedState {
     upstream: RwLock<UpstreamTarget>,
+    direct: RwLock<UpstreamTarget>,
+    fake_ip_ttl: AtomicU32,
     total_q: AtomicU64,
     failed_q: AtomicU64,
+    consecutive_fail: AtomicU64,
+    last_ok_unix: AtomicU64,
     log: Arc<dyn Fn(&str, String) + Send + Sync>,
 }
 
@@ -82,7 +119,7 @@ impl DownstreamListener {
 
 pub struct DnsProxyManager {
     shared: Arc<SharedState>,
-    listeners: HashMap<String, DownstreamListener>,
+    listeners: HashMap<(String, Route), DownstreamListener>,
 }
 
 impl DnsProxyManager {
@@ -90,12 +127,20 @@ impl DnsProxyManager {
         Self {
             shared: Arc::new(SharedState {
                 upstream: RwLock::new(UpstreamTarget::default()),
+                direct: RwLock::new(UpstreamTarget::default()),
+                fake_ip_ttl: AtomicU32::new(DEFAULT_FAKE_IP_TTL),
                 total_q: AtomicU64::new(0),
                 failed_q: AtomicU64::new(0),
+                consecutive_fail: AtomicU64::new(0),
+                last_ok_unix: AtomicU64::new(0),
                 log,
             }),
             listeners: HashMap::new(),
         }
+    }
+
+    pub fn set_fake_ip_ttl(&self, ttl: u32) {
+        self.shared.fake_ip_ttl.store(ttl, Ordering::Relaxed);
     }
 
     pub fn set_upstream(&self, mut target: UpstreamTarget) {
@@ -103,6 +148,21 @@ impl DnsProxyManager {
             target.timeout = Duration::from_secs(3);
         }
         if let Ok(mut guard) = self.shared.upstream.write() {
+            let changed = guard.interface != target.interface
+                || guard.net_id != target.net_id
+                || guard.servers != target.servers;
+            *guard = target;
+            if changed {
+                self.shared.consecutive_fail.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn set_direct_upstream(&self, mut target: UpstreamTarget) {
+        if target.timeout.is_zero() {
+            target.timeout = Duration::from_secs(3);
+        }
+        if let Ok(mut guard) = self.shared.direct.write() {
             *guard = target;
         }
     }
@@ -114,62 +174,101 @@ impl DnsProxyManager {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let dir = self
+            .shared
+            .direct
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         DnsStats {
             total_queries: self.shared.total_q.load(Ordering::Relaxed),
             failed_queries: self.shared.failed_q.load(Ordering::Relaxed),
+            consecutive_failures: self.shared.consecutive_fail.load(Ordering::Relaxed),
+            last_success_unix: self.shared.last_ok_unix.load(Ordering::Relaxed),
             upstream_interface: up.interface,
             servers: up.servers.into_iter().map(|s| s.to_string()).collect(),
+            direct_interface: dir.interface,
+            direct_servers: dir.servers.into_iter().map(|s| s.to_string()).collect(),
         }
     }
 
     pub fn sync_downstreams(
         &mut self,
         bindings: &[DownstreamBinding],
-    ) -> HashMap<String, ListenerPorts> {
-        let want: HashMap<&str, &DownstreamBinding> = bindings
-            .iter()
-            .map(|b| (b.interface.as_str(), b))
-            .collect();
+        with_direct: bool,
+    ) -> HashMap<String, DnsPorts> {
+        let mut want: HashMap<(&str, Route), &DownstreamBinding> = HashMap::new();
+        for b in bindings {
+            want.insert((b.interface.as_str(), Route::Tunnel), b);
+            if with_direct {
+                want.insert((b.interface.as_str(), Route::Direct), b);
+            }
+        }
 
-        let to_remove: Vec<String> = self
+        let to_remove: Vec<(String, Route)> = self
             .listeners
             .iter()
-            .filter(|(iface, ln)| {
-                want.get(iface.as_str())
-                    .map_or(true, |b| ln.binding != **b)
+            .filter(|((iface, route), ln)| {
+                want.get(&(iface.as_str(), *route))
+                    .is_none_or(|b| ln.binding != **b)
             })
             .map(|(k, _)| k.clone())
             .collect();
-        for iface in to_remove {
-            if let Some(ln) = self.listeners.remove(&iface) {
+        for key in to_remove {
+            if let Some(ln) = self.listeners.remove(&key) {
                 ln.stop();
             }
         }
 
-        let mut ports = HashMap::with_capacity(bindings.len());
+        let routes: &[Route] = if with_direct {
+            &[Route::Tunnel, Route::Direct]
+        } else {
+            &[Route::Tunnel]
+        };
+
+        let mut ports: HashMap<String, DnsPorts> = HashMap::with_capacity(bindings.len());
         for b in bindings {
-            if let Some(existing) = self.listeners.get(&b.interface) {
-                ports.insert(b.interface.clone(), existing.ports);
-                continue;
-            }
-            match start_listener(b.clone(), self.shared.clone()) {
-                Ok(ln) => {
-                    let p = ln.ports;
-                    (self.shared.log)(
-                        "info",
-                        format!(
-                            "dns proxy listening on {} ({}) udp=:{} tcp=:{} mark=0x{:x}",
-                            b.interface, b.ipv4, p.udp, p.tcp, b.reply_mark
-                        ),
-                    );
-                    ports.insert(b.interface.clone(), p);
-                    self.listeners.insert(b.interface.clone(), ln);
-                }
-                Err(e) => {
-                    (self.shared.log)(
-                        "warn",
-                        format!("dns listener start failed for {} ({}): {e}", b.interface, b.ipv4),
-                    );
+            let entry = ports.entry(b.interface.clone()).or_default();
+            for &route in routes {
+                let key = (b.interface.clone(), route);
+                let lp = if let Some(existing) = self.listeners.get(&key) {
+                    existing.ports
+                } else {
+                    match start_listener(b.clone(), route, self.shared.clone()) {
+                        Ok(ln) => {
+                            let p = ln.ports;
+                            (self.shared.log)(
+                                "info",
+                                format!(
+                                    "dns proxy listening on {} ({}) [{}] udp=:{} tcp=:{} mark=0x{:x}",
+                                    b.interface,
+                                    b.ipv4,
+                                    route.label(),
+                                    p.udp,
+                                    p.tcp,
+                                    b.reply_mark
+                                ),
+                            );
+                            self.listeners.insert(key, ln);
+                            p
+                        }
+                        Err(e) => {
+                            (self.shared.log)(
+                                "warn",
+                                format!(
+                                    "dns listener [{}] start failed for {} ({}): {e}",
+                                    route.label(),
+                                    b.interface,
+                                    b.ipv4
+                                ),
+                            );
+                            ListenerPorts::default()
+                        }
+                    }
+                };
+                match route {
+                    Route::Tunnel => entry.tunnel = lp,
+                    Route::Direct => entry.direct = lp,
                 }
             }
         }
@@ -191,6 +290,7 @@ impl Drop for DnsProxyManager {
 
 fn start_listener(
     binding: DownstreamBinding,
+    route: Route,
     shared: Arc<SharedState>,
 ) -> io::Result<DownstreamListener> {
     let bind_addr = SocketAddr::new(IpAddr::V4(binding.ipv4), 0);
@@ -230,12 +330,12 @@ fn start_listener(
     let udp_shared = shared.clone();
     let udp_iface = binding.interface.clone();
     let udp_task = tokio::spawn(async move {
-        serve_udp(udp, udp_iface, udp_shared).await;
+        serve_udp(udp, udp_iface, route, udp_shared).await;
     });
 
     let tcp_iface = binding.interface.clone();
     let tcp_task = tokio::spawn(async move {
-        serve_tcp(tcp, tcp_iface, shared).await;
+        serve_tcp(tcp, tcp_iface, route, shared).await;
     });
 
     Ok(DownstreamListener {
@@ -249,7 +349,12 @@ fn start_listener(
     })
 }
 
-async fn serve_udp(socket: Arc<UdpSocket>, iface: String, shared: Arc<SharedState>) {
+async fn serve_udp(
+    socket: Arc<UdpSocket>,
+    iface: String,
+    route: Route,
+    shared: Arc<SharedState>,
+) {
     let sem = Arc::new(Semaphore::new(256));
     let mut buf = vec![0u8; MAX_DNS_PACKET];
     loop {
@@ -262,7 +367,7 @@ async fn serve_udp(socket: Arc<UdpSocket>, iface: String, shared: Arc<SharedStat
                         let st = shared.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Some(resp) = resolve_query(&st, &query, false).await {
+                            if let Some(resp) = resolve_query(&st, route, &query, false).await {
                                 if let Err(e) = sock.send_to(&resp, src).await {
                                     (st.log)("debug", format!("dns udp reply to {src}: {e}"));
                                 }
@@ -284,7 +389,12 @@ async fn serve_udp(socket: Arc<UdpSocket>, iface: String, shared: Arc<SharedStat
     }
 }
 
-async fn serve_tcp(listener: TcpListener, iface: String, shared: Arc<SharedState>) {
+async fn serve_tcp(
+    listener: TcpListener,
+    iface: String,
+    route: Route,
+    shared: Arc<SharedState>,
+) {
     let sem = Arc::new(Semaphore::new(128));
     loop {
         match listener.accept().await {
@@ -293,7 +403,7 @@ async fn serve_tcp(listener: TcpListener, iface: String, shared: Arc<SharedState
                     let st = shared.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        handle_tcp_conn(stream, st).await;
+                        handle_tcp_conn(stream, route, st).await;
                     });
                 }
             }
@@ -305,7 +415,7 @@ async fn serve_tcp(listener: TcpListener, iface: String, shared: Arc<SharedState
     }
 }
 
-async fn handle_tcp_conn(mut stream: TcpStream, shared: Arc<SharedState>) {
+async fn handle_tcp_conn(mut stream: TcpStream, route: Route, shared: Arc<SharedState>) {
     let mut len_buf = [0u8; 2];
     loop {
         match time::timeout(Duration::from_secs(15), stream.read_exact(&mut len_buf)).await {
@@ -321,7 +431,7 @@ async fn handle_tcp_conn(mut stream: TcpStream, shared: Arc<SharedState>) {
             Ok(Ok(_)) => {}
             _ => return,
         }
-        let Some(resp) = resolve_query(&shared, &query, true).await else {
+        let Some(resp) = resolve_query(&shared, route, &query, true).await else {
             return;
         };
         if resp.is_empty() || resp.len() > MAX_DNS_PACKET {
@@ -339,13 +449,17 @@ async fn handle_tcp_conn(mut stream: TcpStream, shared: Arc<SharedState>) {
     }
 }
 
-async fn resolve_query(shared: &SharedState, query: &[u8], use_tcp: bool) -> Option<Vec<u8>> {
+async fn resolve_query(
+    shared: &SharedState,
+    route: Route,
+    query: &[u8],
+    use_tcp: bool,
+) -> Option<Vec<u8>> {
     shared.total_q.fetch_add(1, Ordering::Relaxed);
-    let target = shared
-        .upstream
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let target = match route {
+        Route::Tunnel => shared.upstream.read().map(|g| g.clone()).unwrap_or_default(),
+        Route::Direct => shared.direct.read().map(|g| g.clone()).unwrap_or_default(),
+    };
     if target.servers.is_empty() {
         shared.failed_q.fetch_add(1, Ordering::Relaxed);
         return build_error_response(query, RCODE_SERVFAIL);
@@ -354,24 +468,45 @@ async fn resolve_query(shared: &SharedState, query: &[u8], use_tcp: bool) -> Opt
     let mut last_err = None;
     for &server in &target.servers {
         match exchange_upstream(&target, server, query, use_tcp).await {
-            Ok(resp) if resp.len() >= 12 => return Some(resp),
+            Ok(mut resp) if resp.len() >= 12 => {
+                if route == Route::Tunnel {
+                    shared.consecutive_fail.store(0, Ordering::Relaxed);
+                    shared.last_ok_unix.store(now_unix(), Ordering::Relaxed);
+                    let max_ttl = shared.fake_ip_ttl.load(Ordering::Relaxed);
+                    if max_ttl > 0 {
+                        clamp_fake_ip_ttl(&mut resp, max_ttl);
+                    }
+                }
+                return Some(resp);
+            }
             Ok(_) => last_err = Some(io::Error::new(io::ErrorKind::InvalidData, "short DNS reply")),
             Err(e) => last_err = Some(e),
         }
     }
 
     shared.failed_q.fetch_add(1, Ordering::Relaxed);
+    if route == Route::Tunnel && !target.interface.is_empty() {
+        shared.consecutive_fail.fetch_add(1, Ordering::Relaxed);
+    }
     if let Some(err) = last_err {
         (shared.log)(
             "debug",
             format!(
-                "dns upstream failed (q={} iface={}): {err}",
+                "dns upstream [{}] failed (q={} iface={}): {err}",
+                route.label(),
                 extract_question_name(query),
                 target.interface
             ),
         );
     }
     build_error_response(query, RCODE_SERVFAIL)
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 async fn exchange_upstream(
@@ -453,6 +588,111 @@ fn apply_upstream_sockopts(sock: &Socket, target: &UpstreamTarget) -> io::Result
 // =========================================================================
 // Minimal RFC 1035 DNS wire helpers
 // =========================================================================
+
+/// If the DNS response contains any Fake-IP answer (`198.18.0.0/15` for A, or
+/// `fc00::/18` for AAAA), clamps the TTL of all answer RRs to at most `max_ttl`.
+/// Returns `true` if at least one TTL was modified.
+pub fn clamp_fake_ip_ttl(resp: &mut [u8], max_ttl: u32) -> bool {
+    if max_ttl == 0 || resp.len() < 12 {
+        return false;
+    }
+    let flags = u16::from_be_bytes([resp[2], resp[3]]);
+    if flags & 0x8000 == 0 {
+        return false;
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]);
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]);
+    if ancount == 0 {
+        return false;
+    }
+
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_name(resp, off) else {
+            return false;
+        };
+        if next + 4 > resp.len() {
+            return false;
+        }
+        off = next + 4;
+    }
+
+    let mut ttl_offsets = Vec::with_capacity(ancount as usize);
+    let mut has_fake_ip = false;
+
+    for _ in 0..ancount {
+        let Some(name_end) = skip_name(resp, off) else {
+            return false;
+        };
+        if name_end + 10 > resp.len() {
+            return false;
+        }
+        let rtype = u16::from_be_bytes([resp[name_end], resp[name_end + 1]]);
+        let rclass = u16::from_be_bytes([resp[name_end + 2], resp[name_end + 3]]);
+        let ttl_off = name_end + 4;
+        let rdlen = u16::from_be_bytes([resp[name_end + 8], resp[name_end + 9]]) as usize;
+        let rdata_start = name_end + 10;
+        let rdata_end = rdata_start + rdlen;
+        if rdata_end > resp.len() {
+            return false;
+        }
+
+        ttl_offsets.push(ttl_off);
+        if rclass == 1 {
+            if rtype == 1 && rdlen == 4 {
+                let ip = Ipv4Addr::new(
+                    resp[rdata_start],
+                    resp[rdata_start + 1],
+                    resp[rdata_start + 2],
+                    resp[rdata_start + 3],
+                );
+                if is_fake_ip_v4(ip) {
+                    has_fake_ip = true;
+                }
+            } else if rtype == 28 && rdlen == 16 {
+                let mut bytes = [0u8; 16];
+                bytes.copy_from_slice(&resp[rdata_start..rdata_end]);
+                if is_fake_ip_v6(Ipv6Addr::from(bytes)) {
+                    has_fake_ip = true;
+                }
+            }
+        }
+        off = rdata_end;
+    }
+
+    if !has_fake_ip {
+        return false;
+    }
+
+    let mut changed = false;
+    for ttl_off in ttl_offsets {
+        let ttl = u32::from_be_bytes([
+            resp[ttl_off],
+            resp[ttl_off + 1],
+            resp[ttl_off + 2],
+            resp[ttl_off + 3],
+        ]);
+        if ttl > max_ttl {
+            resp[ttl_off..ttl_off + 4].copy_from_slice(&max_ttl.to_be_bytes());
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[inline]
+fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // RFC 2544 / Clash / sing-box Fake-IPv4 range: 198.18.0.0/15
+    o[0] == 198 && (o[1] & 0xfe) == 18
+}
+
+#[inline]
+fn is_fake_ip_v6(ip: Ipv6Addr) -> bool {
+    let b = ip.octets();
+    // Clash / sing-box default Fake-IPv6 range: fc00::/18
+    b[0] == 0xfc && b[1] == 0x00 && (b[2] & 0xc0) == 0x00
+}
 
 pub fn build_error_response(query: &[u8], rcode: u8) -> Option<Vec<u8>> {
     if query.len() < 12 {
@@ -557,6 +797,19 @@ mod tests {
         buf
     }
 
+    fn build_answer_response(q: &[u8], rtype: u16, ttl: u32, rdata: &[u8]) -> Vec<u8> {
+        let mut r = q.to_vec();
+        r[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        r[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
+        r.extend_from_slice(&[0xC0, 0x0C]); // compression pointer to question name
+        r.extend_from_slice(&rtype.to_be_bytes());
+        r.extend_from_slice(&1u16.to_be_bytes()); // IN
+        r.extend_from_slice(&ttl.to_be_bytes());
+        r.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        r.extend_from_slice(rdata);
+        r
+    }
+
     #[test]
     fn wire_helpers_work() {
         let q = build_test_query(0x1234, "example.com");
@@ -569,24 +822,74 @@ mod tests {
         assert_eq!(flags & 0x000F, u16::from(RCODE_SERVFAIL));
     }
 
+    #[test]
+    fn fake_ip_ttl_clamped_for_v4_and_v6_only() {
+        let q = build_test_query(0x2222, "google.com");
+
+        // Fake-IPv4 (198.18.0.42) with TTL 600 -> clamped to 10
+        let mut fake4 = build_answer_response(&q, 1, 600, &[198, 18, 0, 42]);
+        assert!(clamp_fake_ip_ttl(&mut fake4, 10));
+        let ttl_off = fake4.len() - 4 - 2 - 4;
+        assert_eq!(
+            u32::from_be_bytes(fake4[ttl_off..ttl_off + 4].try_into().unwrap()),
+            10
+        );
+        // Already <= max_ttl -> no change
+        assert!(!clamp_fake_ip_ttl(&mut fake4, 10));
+
+        // Upper half of 198.18.0.0/15 (198.19.255.1) -> clamped
+        let mut fake4b = build_answer_response(&q, 1, 300, &[198, 19, 255, 1]);
+        assert!(clamp_fake_ip_ttl(&mut fake4b, 5));
+
+        // Normal public IP (142.250.190.46) -> untouched
+        let mut real4 = build_answer_response(&q, 1, 300, &[142, 250, 190, 46]);
+        assert!(!clamp_fake_ip_ttl(&mut real4, 10));
+        let ttl_off = real4.len() - 4 - 2 - 4;
+        assert_eq!(
+            u32::from_be_bytes(real4[ttl_off..ttl_off + 4].try_into().unwrap()),
+            300
+        );
+
+        // Fake-IPv6 (fc00::1234 in fc00::/18) -> clamped
+        let fake6_addr: Ipv6Addr = "fc00::1234".parse().unwrap();
+        let mut fake6 = build_answer_response(&q, 28, 120, &fake6_addr.octets());
+        assert!(clamp_fake_ip_ttl(&mut fake6, 10));
+
+        // Non-Fake-IPv6 (2606:4700:4700::1111 and fc00:4000::1 outside /18) -> untouched
+        let real6_addr: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let mut real6 = build_answer_response(&q, 28, 120, &real6_addr.octets());
+        assert!(!clamp_fake_ip_ttl(&mut real6, 10));
+        let outside6: Ipv6Addr = "fc00:4000::1".parse().unwrap();
+        let mut out6 = build_answer_response(&q, 28, 120, &outside6.octets());
+        assert!(!clamp_fake_ip_ttl(&mut out6, 10));
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn proxy_forwards_udp_tcp_and_servfail() {
-        // Start mock upstream UDP + TCP DNS server
+    async fn proxy_forwards_udp_tcp_direct_and_servfail() {
+        // Start mock upstream UDP + TCP DNS server (returns Fake-IP with TTL 300)
         let mock_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = mock_udp.local_addr().unwrap();
         let mock_tcp = TcpListener::bind(addr).await.unwrap();
 
-        let make_reply = |q: &[u8]| {
-            let mut r = q.to_vec();
-            r[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
-            r
-        };
+        // Separate mock direct upstream (returns real IP 1.2.3.4 with TTL 300)
+        let direct_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_udp.local_addr().unwrap();
+
+        let make_tunnel_reply = |q: &[u8]| build_answer_response(q, 1, 300, &[198, 18, 0, 7]);
+        let make_direct_reply = |q: &[u8]| build_answer_response(q, 1, 300, &[1, 2, 3, 4]);
 
         let u_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             while let Ok((n, src)) = mock_udp.recv_from(&mut buf).await {
-                let r = make_reply(&buf[..n]);
+                let r = make_tunnel_reply(&buf[..n]);
                 let _ = mock_udp.send_to(&r, src).await;
+            }
+        });
+        let d_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, src)) = direct_udp.recv_from(&mut buf).await {
+                let r = make_direct_reply(&buf[..n]);
+                let _ = direct_udp.send_to(&r, src).await;
             }
         });
         let t_task = tokio::spawn(async move {
@@ -600,7 +903,7 @@ mod tests {
                     if c.read_exact(&mut q).await.is_err() {
                         return;
                     }
-                    let r = make_reply(&q);
+                    let r = make_tunnel_reply(&q);
                     let _ = c.write_all(&(r.len() as u16).to_be_bytes()).await;
                     let _ = c.write_all(&r).await;
                 });
@@ -608,39 +911,75 @@ mod tests {
         });
 
         let mut mgr = DnsProxyManager::new(Arc::new(|_, _| {}));
+        mgr.set_fake_ip_ttl(10);
         mgr.set_upstream(UpstreamTarget {
             interface: String::new(),
             net_id: 0,
             servers: vec![addr],
             timeout: Duration::from_secs(2),
         });
-        let ports = mgr.sync_downstreams(&[DownstreamBinding {
-            interface: "lo".into(),
-            ipv4: Ipv4Addr::LOCALHOST,
-            reply_mark: 0,
-        }]);
+        mgr.set_direct_upstream(UpstreamTarget {
+            interface: String::new(),
+            net_id: 0,
+            servers: vec![direct_addr],
+            timeout: Duration::from_secs(2),
+        });
+        let ports = mgr.sync_downstreams(
+            &[DownstreamBinding {
+                interface: "lo".into(),
+                ipv4: Ipv4Addr::LOCALHOST,
+                reply_mark: 0,
+            }],
+            true,
+        );
         let lp = ports["lo"];
-        assert!(lp.udp > 0 && lp.tcp > 0);
+        assert!(lp.tunnel.udp > 0 && lp.tunnel.tcp > 0);
+        assert!(lp.direct.udp > 0 && lp.direct.tcp > 0);
+        assert_ne!(lp.tunnel.udp, lp.direct.udp);
 
         let q = build_test_query(0xABCD, "test.vpnhotspot.local");
 
-        // UDP check
+        // Tunnel UDP check + Fake-IP TTL clamp verification
         let client_u = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client_u
-            .send_to(&q, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), lp.udp))
+            .send_to(
+                &q,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), lp.tunnel.udp),
+            )
             .await
             .unwrap();
         let mut rbuf = [0u8; 4096];
         let (rn, _) = client_u.recv_from(&mut rbuf).await.unwrap();
         assert!(rn >= 12);
         assert_eq!(u16::from_be_bytes([rbuf[0], rbuf[1]]), 0xABCD);
-        assert_eq!(u16::from_be_bytes([rbuf[2], rbuf[3]]), 0x8180);
+        assert_eq!(&rbuf[rn - 4..rn], &[198, 18, 0, 7]);
+        assert_eq!(
+            u32::from_be_bytes(rbuf[rn - 10..rn - 6].try_into().unwrap()),
+            10
+        );
 
-        // TCP check
-        let mut client_t =
-            TcpStream::connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), lp.tcp))
-                .await
-                .unwrap();
+        // Direct UDP check (no Fake-IP clamp, goes to direct upstream)
+        client_u
+            .send_to(
+                &q,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), lp.direct.udp),
+            )
+            .await
+            .unwrap();
+        let (rn_dir, _) = client_u.recv_from(&mut rbuf).await.unwrap();
+        assert_eq!(&rbuf[rn_dir - 4..rn_dir], &[1, 2, 3, 4]);
+        assert_eq!(
+            u32::from_be_bytes(rbuf[rn_dir - 10..rn_dir - 6].try_into().unwrap()),
+            300
+        );
+
+        // Tunnel TCP check
+        let mut client_t = TcpStream::connect(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            lp.tunnel.tcp,
+        ))
+        .await
+        .unwrap();
         client_t
             .write_all(&(q.len() as u16).to_be_bytes())
             .await
@@ -653,10 +992,17 @@ mod tests {
         assert_eq!(u16::from_be_bytes([tr[0], tr[1]]), 0xABCD);
         assert_eq!(u16::from_be_bytes([tr[2], tr[3]]), 0x8180);
 
+        let st = mgr.stats();
+        assert_eq!(st.consecutive_failures, 0);
+        assert!(st.last_success_unix > 0);
+
         // SERVFAIL when no upstream servers
         mgr.set_upstream(UpstreamTarget::default());
         client_u
-            .send_to(&q, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), lp.udp))
+            .send_to(
+                &q,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), lp.tunnel.udp),
+            )
             .await
             .unwrap();
         let (rn2, _) = client_u.recv_from(&mut rbuf).await.unwrap();
@@ -668,6 +1014,7 @@ mod tests {
 
         mgr.stop_all();
         u_task.abort();
+        d_task.abort();
         t_task.abort();
     }
 }

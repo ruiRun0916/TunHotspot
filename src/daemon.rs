@@ -17,13 +17,17 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 
-use crate::android::{self, ConnectivityInfo, DiscoveredDns, RulePriorities, ALL_MANAGED_PRIORITIES};
+use crate::android::{
+    self, ConnectivityInfo, DiscoveredDns, RulePriorities, ALL_MANAGED_PRIORITIES, BYPASS_MARK,
+};
 use crate::config::{self, Config, IPV6_MODE_NAT66};
-use crate::dnsproxy::{DnsProxyManager, DnsStats, DownstreamBinding, ListenerPorts, UpstreamTarget};
+use crate::conntrack::{self, DownstreamSubnet};
+use crate::dnsproxy::{DnsPorts, DnsProxyManager, DnsStats, DownstreamBinding, UpstreamTarget};
 use crate::firewall::{DesiredState, DownstreamSpec, FirewallManager, UpstreamSpec};
+use crate::module_status::{self, ModuleStatusUpdater};
 use crate::netstate::{
     self, DesiredRule, DownstreamInfo, EventMonitor, Family, InterfaceSummary, NetlinkClient,
-    PolicyAction, Topology, UpstreamInfo,
+    PolicyAction, RawSnapshot, Topology, UpstreamInfo,
 };
 
 pub const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -68,6 +72,8 @@ pub struct ClientInfo {
     pub hostname: String,
     pub state: String,
     pub blocked: bool,
+    #[serde(default)]
+    pub bypass: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -78,6 +84,10 @@ pub struct DownstreamStatus {
     pub dns_udp_port: u16,
     #[serde(skip_serializing_if = "is_zero_u16")]
     pub dns_tcp_port: u16,
+    #[serde(skip_serializing_if = "is_zero_u16")]
+    pub dns_direct_udp_port: u16,
+    #[serde(skip_serializing_if = "is_zero_u16")]
+    pub dns_direct_tcp_port: u16,
 }
 
 fn is_zero_u16(v: &u16) -> bool {
@@ -99,6 +109,10 @@ pub struct Status {
     pub effective_ipv6_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tether_offload_disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conntrack_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conntrack_max: Option<u64>,
     pub upstreams: Vec<UpstreamInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<UpstreamInfo>,
@@ -260,13 +274,21 @@ fn format_local_timestamp() -> String {
 // Client Aggregation
 // =========================================================================
 
-pub fn build_clients(topo: &Topology, blocked_macs: &[String]) -> Vec<ClientInfo> {
+pub fn build_clients(
+    topo: &Topology,
+    blocked_macs: &[String],
+    bypass_macs: &[String],
+) -> Vec<ClientInfo> {
     let down_set: HashSet<&str> = topo
         .downstreams
         .iter()
         .map(|d| d.interface.as_str())
         .collect();
     let blocked_set: HashSet<String> = blocked_macs
+        .iter()
+        .map(|m| m.to_ascii_lowercase())
+        .collect();
+    let bypass_set: HashSet<String> = bypass_macs
         .iter()
         .map(|m| m.to_ascii_lowercase())
         .collect();
@@ -287,6 +309,7 @@ pub fn build_clients(topo: &Topology, blocked_macs: &[String]) -> Vec<ClientInfo
             hostname: leases.get(&n.mac).cloned().unwrap_or_default(),
             state: st_name.to_string(),
             blocked: blocked_set.contains(&n.mac),
+            bypass: bypass_set.contains(&n.mac),
         });
         if state_rank(st_name) < state_rank(&entry.state) {
             entry.state = st_name.to_string();
@@ -350,7 +373,7 @@ fn state_rank(name: &str) -> u8 {
 pub enum IpcRequest {
     Status { #[serde(default)] refresh: bool },
     GetConfig,
-    SetConfig { config: Config },
+    SetConfig { config: Box<Config> },
     Toggle,
     Enable,
     Disable,
@@ -358,6 +381,8 @@ pub enum IpcRequest {
     Clean,
     Block { mac: String },
     Unblock { mac: String },
+    Bypass { mac: String },
+    Unbypass { mac: String },
     Logs { #[serde(default)] lines: usize },
     Stop,
 }
@@ -422,7 +447,12 @@ pub fn ipc_call(socket_path: &Path, req: &IpcRequest) -> Result<serde_json::Valu
 // =========================================================================
 
 enum ControlMsg {
-    Reconcile { force_refresh: bool },
+    Reconcile {
+        refresh_sys: bool,
+        force_fw: bool,
+    },
+    ConnRecheck,
+    GraceExpired,
     Ipc {
         req: IpcRequest,
         reply: oneshot::Sender<IpcResponse>,
@@ -437,6 +467,22 @@ struct DnsCacheKey {
     iface: String,
     ifindex: u32,
     net_id: u32,
+}
+
+/// Compact fingerprint of active links and UID-range VPN rules used to avoid
+/// running `dumpsys connectivity` when topology hasn't actually changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TopoSig {
+    links: Vec<(u32, String, bool)>,
+    vpn_rule_tables: Vec<u32>,
+}
+
+/// Fingerprint of the active egress path used to trigger selective conntrack
+/// flush whenever hotspot packets start leaving via a different upstream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EgressSig {
+    mode: String,
+    upstreams: Vec<(String, u32, u32)>,
 }
 
 struct LockGuard {
@@ -492,10 +538,11 @@ pub async fn run_daemon(paths: DaemonPaths, foreground: bool) -> Result<(), Stri
     logger.log(
         "info",
         format!(
-            "vpnhotspotd {} (Rust) starting (pid={}, sdk={}, rule_prio={}/{}/{})",
+            "vpnhotspotd {} (Rust) starting (pid={}, sdk={}, rule_prio={}/{}/{}/{})",
             VERSION,
             std::process::id(),
             sdk,
+            prio.bypass,
             prio.primary,
             prio.fallback,
             prio.disable_system
@@ -509,6 +556,7 @@ pub async fn run_daemon(paths: DaemonPaths, foreground: bool) -> Result<(), Stri
         Arc::new(move |lvl: &str, msg: String| l.log(lvl, msg))
     };
     let dns_mgr = DnsProxyManager::new(log_cb);
+    dns_mgr.set_fake_ip_ttl(cfg.dns.fake_ip_ttl);
 
     let (tx, mut rx) = mpsc::channel::<ControlMsg>(64);
 
@@ -579,7 +627,8 @@ pub async fn run_daemon(paths: DaemonPaths, foreground: bool) -> Result<(), Stri
                 match mon.next_relevant().await {
                     Ok(true) => {
                         let _ = nl_tx.try_send(ControlMsg::Reconcile {
-                            force_refresh: false,
+                            refresh_sys: false,
+                            force_fw: false,
                         });
                     }
                     Ok(false) => {}
@@ -590,7 +639,8 @@ pub async fn run_daemon(paths: DaemonPaths, foreground: bool) -> Result<(), Stri
                             Ok(new_mon) => {
                                 mon = new_mon;
                                 let _ = nl_tx.try_send(ControlMsg::Reconcile {
-                                    force_refresh: true,
+                                    refresh_sys: true,
+                                    force_fw: false,
                                 });
                             }
                             Err(e2) => {
@@ -609,7 +659,8 @@ pub async fn run_daemon(paths: DaemonPaths, foreground: bool) -> Result<(), Stri
                 loop {
                     tick.tick().await;
                     let _ = nl_tx.try_send(ControlMsg::Reconcile {
-                        force_refresh: false,
+                        refresh_sys: false,
+                        force_fw: false,
                     });
                 }
             }
@@ -626,10 +677,20 @@ pub async fn run_daemon(paths: DaemonPaths, foreground: bool) -> Result<(), Stri
         started_at,
         status: Status::default(),
         rules_dirty: true,
+        offload_state: None,
+        last_topo_sig: None,
         conn_info: ConnectivityInfo::default(),
         conn_fetched_at: None,
+        conn_recheck_armed: false,
         dns_cache: HashMap::new(),
         last_dns_up: None,
+        vpn_seen: false,
+        vpn_lost_at: None,
+        grace_timer_armed: false,
+        last_egress_sig: None,
+        last_fallback_sig: None,
+        egress_interrupted: false,
+        module_status: ModuleStatusUpdater::discover(),
         logger: logger.clone(),
         nl,
         fw,
@@ -638,24 +699,27 @@ pub async fn run_daemon(paths: DaemonPaths, foreground: bool) -> Result<(), Stri
     };
 
     // Initial reconcile immediately
-    if let Err(e) = state.reconcile_once(true).await {
+    if let Err(e) = state.reconcile_once(true, true).await {
         logger.log("warn", format!("initial reconcile warning: {e}"));
     }
 
     // Single-owner debounced event loop
     let debounce_delay = Duration::from_millis(200);
     let mut pending_reconcile = false;
-    let mut pending_force = false;
+    let mut pending_refresh_sys = false;
+    let mut pending_force_fw = false;
     let debounce_sleep = time::sleep(Duration::from_secs(86400));
     tokio::pin!(debounce_sleep);
 
     loop {
         tokio::select! {
             _ = &mut debounce_sleep, if pending_reconcile => {
-                let force = pending_force;
+                let refresh_sys = pending_refresh_sys;
+                let force_fw = pending_force_fw;
                 pending_reconcile = false;
-                pending_force = false;
-                if let Err(e) = state.reconcile_once(force).await {
+                pending_refresh_sys = false;
+                pending_force_fw = false;
+                if let Err(e) = state.reconcile_once(refresh_sys, force_fw).await {
                     logger.log("warn", format!("reconcile error: {e}"));
                 }
             }
@@ -663,16 +727,29 @@ pub async fn run_daemon(paths: DaemonPaths, foreground: bool) -> Result<(), Stri
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
                 match msg {
-                    ControlMsg::Reconcile { force_refresh } => {
-                        pending_force |= force_refresh;
+                    ControlMsg::Reconcile { refresh_sys, force_fw } => {
+                        pending_refresh_sys |= refresh_sys;
+                        pending_force_fw |= force_fw;
                         if !pending_reconcile {
                             pending_reconcile = true;
                             debounce_sleep.as_mut().reset(time::Instant::now() + debounce_delay);
                         }
                     }
+                    ControlMsg::ConnRecheck => {
+                        state.conn_recheck_armed = false;
+                        if let Err(e) = state.reconcile_once(true, false).await {
+                            logger.log("warn", format!("connectivity recheck error: {e}"));
+                        }
+                    }
+                    ControlMsg::GraceExpired => {
+                        state.grace_timer_armed = false;
+                        if let Err(e) = state.reconcile_once(false, false).await {
+                            logger.log("warn", format!("grace expiry reconcile error: {e}"));
+                        }
+                    }
                     ControlMsg::BootCompleted => {
                         state.apply_tether_offload().await;
-                        if let Err(e) = state.reconcile_once(true).await {
+                        if let Err(e) = state.reconcile_once(true, false).await {
                             logger.log("warn", format!("post-boot reconcile warning: {e}"));
                         }
                     }
@@ -711,6 +788,10 @@ pub async fn run_daemon(paths: DaemonPaths, foreground: bool) -> Result<(), Stri
     logger.log("info", "cleaning up routing, firewall, and DNS listeners before exit");
     if let Err(e) = state.clean_now().await {
         logger.log("warn", format!("shutdown cleanup error: {e}"));
+    }
+    if state.cfg.module_status {
+        let stopped = module_status::format_status_prefix("stopped", &[], &[]);
+        state.module_status.update(Some(&stopped));
     }
 
     Ok(())
@@ -758,10 +839,20 @@ struct DaemonState {
     started_at: Instant,
     status: Status,
     rules_dirty: bool,
+    offload_state: Option<bool>,
+    last_topo_sig: Option<TopoSig>,
     conn_info: ConnectivityInfo,
     conn_fetched_at: Option<Instant>,
+    conn_recheck_armed: bool,
     dns_cache: HashMap<DnsCacheKey, DiscoveredDns>,
     last_dns_up: Option<DnsCacheKey>,
+    vpn_seen: bool,
+    vpn_lost_at: Option<Instant>,
+    grace_timer_armed: bool,
+    last_egress_sig: Option<EgressSig>,
+    last_fallback_sig: Option<(String, u32)>,
+    egress_interrupted: bool,
+    module_status: ModuleStatusUpdater,
     logger: Logger,
     nl: NetlinkClient,
     fw: FirewallManager,
@@ -774,7 +865,7 @@ impl DaemonState {
         match req {
             IpcRequest::Status { refresh } => {
                 if refresh {
-                    let _ = self.reconcile_once(true).await;
+                    let _ = self.reconcile_once(true, true).await;
                 }
                 let st = self.live_status().await;
                 IpcResponse::ok_json(&st)
@@ -784,7 +875,7 @@ impl DaemonState {
                 if let Err(e) = config.normalize_and_validate() {
                     return IpcResponse::err(e);
                 }
-                if let Err(e) = self.apply_new_config(config, true).await {
+                if let Err(e) = self.apply_new_config(*config, true).await {
                     return IpcResponse::err(e);
                 }
                 let st = self.live_status().await;
@@ -824,7 +915,7 @@ impl DaemonState {
             IpcRequest::Clean => {
                 let clean_res = self.clean_now().await;
                 if self.cfg.enabled {
-                    let _ = self.reconcile_once(true).await;
+                    let _ = self.reconcile_once(true, true).await;
                 }
                 match clean_res {
                     Ok(()) => IpcResponse::ok_json(&self.live_status().await),
@@ -855,6 +946,30 @@ impl DaemonState {
                 }
                 Err(e) => IpcResponse::err(e),
             },
+            IpcRequest::Bypass { mac } => match config::normalize_mac(&mac) {
+                Ok(norm) => {
+                    let mut next = self.cfg.clone();
+                    if !next.bypass_macs.contains(&norm) {
+                        next.bypass_macs.push(norm);
+                    }
+                    if let Err(e) = self.apply_new_config(next, true).await {
+                        return IpcResponse::err(e);
+                    }
+                    IpcResponse::ok_json(&self.live_status().await)
+                }
+                Err(e) => IpcResponse::err(e),
+            },
+            IpcRequest::Unbypass { mac } => match config::normalize_mac(&mac) {
+                Ok(norm) => {
+                    let mut next = self.cfg.clone();
+                    next.bypass_macs.retain(|m| m != &norm);
+                    if let Err(e) = self.apply_new_config(next, true).await {
+                        return IpcResponse::err(e);
+                    }
+                    IpcResponse::ok_json(&self.live_status().await)
+                }
+                Err(e) => IpcResponse::err(e),
+            },
             IpcRequest::Logs { lines } => {
                 let n = if lines == 0 { 150 } else { lines };
                 let out = serde_json::json!({ "lines": self.logger.recent(n) });
@@ -871,10 +986,12 @@ impl DaemonState {
         }
         self.cfg = cfg;
         self.logger.set_level(&self.cfg.log_level);
+        self.dns_mgr.set_fake_ip_ttl(self.cfg.dns.fake_ip_ttl);
         self.dns_cache.clear();
         self.conn_fetched_at = None;
+        self.fw.invalidate_cache();
         self.apply_tether_offload().await;
-        let _ = self.reconcile_once(true).await;
+        let _ = self.reconcile_once(true, true).await;
         Ok(())
     }
 
@@ -889,6 +1006,26 @@ impl DaemonState {
         st.android_sdk = self.sdk;
         st.dns = self.dns_mgr.stats();
 
+        if st.routing_active
+            && st.dns.consecutive_failures >= 5
+            && !st.dns.upstream_interface.is_empty()
+        {
+            st.warnings.push(format!(
+                "DNS 上游 {} 连续 {} 次查询失败，代理 App 可能被系统冻结或已断开",
+                st.dns.upstream_interface, st.dns.consecutive_failures
+            ));
+        }
+
+        if let Some((count, max)) = android::conntrack_usage() {
+            st.conntrack_count = Some(count);
+            st.conntrack_max = Some(max);
+            if max > 0 && count.saturating_mul(100) / max >= 90 {
+                st.warnings.push(format!(
+                    "内核连接跟踪表占用偏高 ({count}/{max})，可能影响新连接建立"
+                ));
+            }
+        }
+
         // On-demand live client refresh without noisy kernel NEIGH wakeups
         if !st.downstreams.is_empty() {
             let idx_map: HashMap<u32, String> = st
@@ -902,23 +1039,28 @@ impl DaemonState {
                 neighbours,
                 ..Default::default()
             };
-            st.clients = build_clients(&topo, &self.cfg.blocked_macs);
+            st.clients = build_clients(&topo, &self.cfg.blocked_macs, &self.cfg.bypass_macs);
         }
         st
     }
 
-    async fn apply_tether_offload(&self) {
-        if !android::is_android() || !self.cfg.disable_tether_offload {
+    async fn apply_tether_offload(&mut self) {
+        if !android::is_android() {
             return;
         }
-        if android::get_tether_offload_disabled().await.unwrap_or(false) {
+        let current = android::get_tether_offload_disabled().await.ok();
+        self.offload_state = current;
+        if !self.cfg.disable_tether_offload || current == Some(true) {
             return;
         }
         match android::set_tether_offload_disabled(true).await {
-            Ok(()) => self.logger.log(
-                "info",
-                "disabled Android tethering hardware offload (tether_offload_disabled=1)",
-            ),
+            Ok(()) => {
+                self.offload_state = Some(true);
+                self.logger.log(
+                    "info",
+                    "disabled Android tethering hardware offload (tether_offload_disabled=1)",
+                );
+            }
             Err(e) => self
                 .logger
                 .log("warn", format!("failed to disable tether offload: {e}")),
@@ -941,7 +1083,29 @@ impl DaemonState {
         }
     }
 
-    async fn reconcile_once(&mut self, force_refresh: bool) -> Result<(), String> {
+    fn update_module_status(&mut self) {
+        if !self.cfg.module_status {
+            self.module_status.update(None);
+            return;
+        }
+        let ups: Vec<String> = self
+            .status
+            .upstreams
+            .iter()
+            .map(|u| u.interface.clone())
+            .collect();
+        let downs: Vec<String> = self
+            .status
+            .downstreams
+            .iter()
+            .map(|d| d.info.interface.clone())
+            .collect();
+        let prefix =
+            module_status::format_status_prefix(&self.status.effective_mode, &ups, &downs);
+        self.module_status.update(Some(&prefix));
+    }
+
+    async fn reconcile_once(&mut self, refresh_sys: bool, force_fw: bool) -> Result<(), String> {
         let raw = match self.nl.read_raw_snapshot().await {
             Ok(s) => s,
             Err(e) => {
@@ -952,29 +1116,49 @@ impl DaemonState {
             }
         };
 
-        // Refresh dumpsys connectivity snapshot when forced, stale (>5s), or a VPN-like link exists
+        // Query dumpsys connectivity only when topology changed, forced, or >60s stale.
+        let topo_sig = compute_topo_sig(&raw);
+        let topo_changed = self.last_topo_sig.as_ref() != Some(&topo_sig);
+        self.last_topo_sig = Some(topo_sig);
+
         let should_query_conn = android::is_android()
-            && (force_refresh
+            && (refresh_sys
+                || topo_changed
                 || self
                     .conn_fetched_at
-                    .is_none_or(|t| t.elapsed() > Duration::from_secs(5)));
+                    .is_none_or(|t| t.elapsed() > Duration::from_secs(60)));
         if should_query_conn {
             self.conn_info = android::query_connectivity().await;
             self.conn_fetched_at = Some(Instant::now());
         }
+        if topo_changed && android::is_android() && !self.conn_recheck_armed {
+            self.conn_recheck_armed = true;
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                time::sleep(Duration::from_millis(1500)).await;
+                let _ = tx.try_send(ControlMsg::ConnRecheck);
+            });
+        }
+
+        // Refresh tether_offload_disabled only on explicit/startup refresh; reuse cache otherwise.
+        if android::is_android() && (refresh_sys || self.offload_state.is_none()) {
+            self.offload_state = android::get_tether_offload_disabled().await.ok();
+        }
+        let offload_disabled = self.offload_state;
 
         let topo = netstate::classify(&raw, &self.cfg, self.prio, &self.conn_info.vpn_interfaces);
-        let clients = build_clients(&topo, &self.cfg.blocked_macs);
-
-        let offload_disabled = if android::is_android() {
-            android::get_tether_offload_disabled().await.ok()
-        } else {
-            None
-        };
+        let clients = build_clients(&topo, &self.cfg.blocked_macs, &self.cfg.bypass_macs);
 
         // Disabled or no active hotspot downstreams: withdraw cleanly once
         if !self.cfg.enabled || topo.downstreams.is_empty() {
             self.dns_mgr.stop_all();
+            self.vpn_seen = false;
+            self.vpn_lost_at = None;
+            self.grace_timer_armed = false;
+            self.last_egress_sig = None;
+            self.last_fallback_sig = None;
+            self.egress_interrupted = false;
+
             let mut combined_err = None;
             if self.rules_dirty {
                 let e1 = self.nl.clean_managed_rules(&ALL_MANAGED_PRIORITIES).await;
@@ -1005,15 +1189,52 @@ impl DaemonState {
                 last_reconcile_unix: now_unix(),
                 ..Default::default()
             };
+            self.update_module_status();
             return match combined_err {
                 Some(e) => Err(e),
                 None => Ok(()),
             };
         }
 
+        // VPN reconnect grace period: avoid leaking to fallback during brief proxy restarts.
+        let mut in_grace = false;
+        if !topo.upstreams.is_empty() {
+            self.vpn_seen = true;
+            self.vpn_lost_at = None;
+            self.grace_timer_armed = false;
+        } else if self.vpn_seen
+            && !self.cfg.leak_protection
+            && topo.fallback.is_some()
+            && self.cfg.vpn_grace_seconds > 0
+        {
+            let lost_at = *self.vpn_lost_at.get_or_insert_with(Instant::now);
+            let grace = Duration::from_secs(self.cfg.vpn_grace_seconds);
+            if lost_at.elapsed() < grace {
+                in_grace = true;
+                if !self.grace_timer_armed {
+                    self.grace_timer_armed = true;
+                    let wait = grace.saturating_sub(lost_at.elapsed()) + Duration::from_millis(80);
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        time::sleep(wait).await;
+                        let _ = tx.try_send(ControlMsg::GraceExpired);
+                    });
+                }
+            } else {
+                self.vpn_seen = false;
+                self.vpn_lost_at = None;
+                self.grace_timer_armed = false;
+            }
+        } else {
+            self.vpn_lost_at = None;
+            self.grace_timer_armed = false;
+        }
+
+        let effective_leak = self.cfg.leak_protection || in_grace;
+
         // Allowed IPv4 upstreams
         let mut allowed_v4 = topo.upstreams.clone();
-        if !self.cfg.leak_protection {
+        if !effective_leak {
             if let Some(fb) = &topo.fallback {
                 allowed_v4.push(fb.clone());
             }
@@ -1021,10 +1242,26 @@ impl DaemonState {
 
         let effective_mode = if !topo.upstreams.is_empty() {
             "vpn"
-        } else if !self.cfg.leak_protection && topo.fallback.is_some() {
+        } else if in_grace {
+            "grace"
+        } else if !effective_leak && topo.fallback.is_some() {
             "fallback"
         } else {
             "blocked"
+        };
+
+        // Per-client direct bypass (MAC -> fallback WAN, blocked takes precedence)
+        let active_bypass_macs: Vec<String> = self
+            .cfg
+            .bypass_macs
+            .iter()
+            .filter(|m| !self.cfg.blocked_macs.iter().any(|b| b.eq_ignore_ascii_case(m)))
+            .cloned()
+            .collect();
+        let bypass_upstream = if !active_bypass_macs.is_empty() {
+            topo.fallback.clone()
+        } else {
+            None
         };
 
         // IPv6 NAT66 eligibility
@@ -1045,34 +1282,46 @@ impl DaemonState {
         // Desired FIB rules
         let mut desired_rules = Vec::new();
         for down in &topo.downstreams {
-            for u in &topo.upstreams {
-                desired_rules.push(DesiredRule {
-                    family: Family::V4,
-                    priority: self.prio.primary,
-                    iif_name: down.interface.clone(),
-                    table: u.table,
-                    action: PolicyAction::ToTable,
-                });
+            if let Some(fb) = &bypass_upstream {
+                desired_rules.push(
+                    DesiredRule::new(
+                        Family::V4,
+                        self.prio.bypass,
+                        &down.interface,
+                        fb.table,
+                        PolicyAction::ToTable,
+                    )
+                    .with_mark(BYPASS_MARK, BYPASS_MARK),
+                );
             }
-            if !self.cfg.leak_protection {
+            for u in &topo.upstreams {
+                desired_rules.push(DesiredRule::new(
+                    Family::V4,
+                    self.prio.primary,
+                    &down.interface,
+                    u.table,
+                    PolicyAction::ToTable,
+                ));
+            }
+            if !effective_leak {
                 if let Some(fb) = &topo.fallback {
-                    desired_rules.push(DesiredRule {
-                        family: Family::V4,
-                        priority: self.prio.fallback,
-                        iif_name: down.interface.clone(),
-                        table: fb.table,
-                        action: PolicyAction::ToTable,
-                    });
+                    desired_rules.push(DesiredRule::new(
+                        Family::V4,
+                        self.prio.fallback,
+                        &down.interface,
+                        fb.table,
+                        PolicyAction::ToTable,
+                    ));
                 }
             }
-            if self.cfg.leak_protection {
-                desired_rules.push(DesiredRule {
-                    family: Family::V4,
-                    priority: self.prio.disable_system,
-                    iif_name: down.interface.clone(),
-                    table: 0,
-                    action: PolicyAction::Unreachable,
-                });
+            if effective_leak {
+                desired_rules.push(DesiredRule::new(
+                    Family::V4,
+                    self.prio.disable_system,
+                    &down.interface,
+                    0,
+                    PolicyAction::Unreachable,
+                ));
             }
 
             if use_ipv6_nat {
@@ -1086,29 +1335,31 @@ impl DaemonState {
                     } else {
                         self.prio.primary
                     };
-                    desired_rules.push(DesiredRule {
-                        family: Family::V6,
-                        priority: p,
-                        iif_name: down.interface.clone(),
-                        table: u.table,
-                        action: PolicyAction::ToTable,
-                    });
+                    desired_rules.push(DesiredRule::new(
+                        Family::V6,
+                        p,
+                        &down.interface,
+                        u.table,
+                        PolicyAction::ToTable,
+                    ));
                 }
-                if self.cfg.leak_protection {
-                    desired_rules.push(DesiredRule {
-                        family: Family::V6,
-                        priority: self.prio.disable_system,
-                        iif_name: down.interface.clone(),
-                        table: 0,
-                        action: PolicyAction::Unreachable,
-                    });
+                if effective_leak {
+                    desired_rules.push(DesiredRule::new(
+                        Family::V6,
+                        self.prio.disable_system,
+                        &down.interface,
+                        0,
+                        PolicyAction::Unreachable,
+                    ));
                 }
             }
         }
 
         // Sync DNS proxy upstream + downstream listeners
+        let with_direct_dns = bypass_upstream.is_some();
         let dns_ports = if self.cfg.dns.enabled {
-            self.sync_dns_upstream(&topo, force_refresh).await;
+            self.sync_dns_upstream(&topo, effective_leak, bypass_upstream.as_ref(), refresh_sys)
+                .await;
             let bindings: Vec<DownstreamBinding> = topo
                 .downstreams
                 .iter()
@@ -1120,7 +1371,7 @@ impl DaemonState {
                     })
                 })
                 .collect();
-            self.dns_mgr.sync_downstreams(&bindings)
+            self.dns_mgr.sync_downstreams(&bindings, with_direct_dns)
         } else {
             self.dns_mgr.stop_all();
             HashMap::new()
@@ -1150,8 +1401,10 @@ impl DaemonState {
                         interface: d.interface.clone(),
                         ipv4: d.ipv4.clone(),
                         subnet: d.subnet.clone(),
-                        dns_udp: lp.udp,
-                        dns_tcp: lp.tcp,
+                        dns_udp: lp.tunnel.udp,
+                        dns_tcp: lp.tunnel.tcp,
+                        dns_direct_udp: lp.direct.udp,
+                        dns_direct_tcp: lp.direct.tcp,
                     }
                 })
                 .collect(),
@@ -1168,14 +1421,19 @@ impl DaemonState {
                 })
                 .collect(),
             blocked_macs: self.cfg.blocked_macs.clone(),
-            leak_protection: self.cfg.leak_protection,
+            bypass_macs: active_bypass_macs,
+            bypass_upstream: bypass_upstream.as_ref().map(|u| UpstreamSpec {
+                interface: u.interface.clone(),
+            }),
+            leak_protection: effective_leak,
             dns_enabled: self.cfg.dns.enabled,
             dns_hijack_all: self.cfg.dns.hijack_all,
             clamp_mss: self.cfg.clamp_mss,
+            ttl_fix: self.cfg.ttl_fix,
             ipv6_mode: self.cfg.ipv6_mode.clone(),
         };
 
-        let (fw_res, fw_err) = match self.fw.apply(&fw_state).await {
+        let (fw_res, fw_err) = match self.fw.apply(&fw_state, force_fw).await {
             Ok(res) => (res, None),
             Err(e) => (
                 crate::firewall::ApplyResult {
@@ -1185,6 +1443,10 @@ impl DaemonState {
                 Some(e),
             ),
         };
+
+        // Selective conntrack flush AFTER new routes & firewall are installed so
+        // reconnecting hotspot flows immediately land on the new egress path.
+        self.maybe_flush_conntrack(effective_mode, &topo, &clients);
 
         let combined_err = join_errs([v4_rule_err, v6_rule_err, fw_err]);
         self.log_transition(effective_mode, &topo, &fw_res.effective_ipv6_mode);
@@ -1205,6 +1467,7 @@ impl DaemonState {
             last_reconcile_unix: now_unix(),
             ..Default::default()
         };
+        self.update_module_status();
 
         match combined_err {
             Some(e) => Err(e),
@@ -1212,39 +1475,153 @@ impl DaemonState {
         }
     }
 
-    async fn sync_dns_upstream(&mut self, topo: &Topology, force_refresh: bool) {
+    fn maybe_flush_conntrack(&mut self, mode: &str, topo: &Topology, clients: &[ClientInfo]) {
+        if !self.cfg.flush_conntrack {
+            return;
+        }
+        let fb_sig = topo.fallback.as_ref().map(|f| (f.interface.clone(), f.ifindex));
+        let fb_changed = fb_sig != self.last_fallback_sig;
+        self.last_fallback_sig = fb_sig;
+
+        let active_egress = match mode {
+            "vpn" => Some(EgressSig {
+                mode: "vpn".to_string(),
+                upstreams: topo
+                    .upstreams
+                    .iter()
+                    .map(|u| (u.interface.clone(), u.ifindex, u.table))
+                    .collect(),
+            }),
+            "fallback" => topo.fallback.as_ref().map(|f| EgressSig {
+                mode: "fallback".to_string(),
+                upstreams: vec![(f.interface.clone(), f.ifindex, f.table)],
+            }),
+            _ => {
+                // Entering grace or blocked: mark interrupted so resuming VPN always flushes.
+                self.egress_interrupted = true;
+                None
+            }
+        };
+
+        let Some(new_sig) = active_egress else {
+            return;
+        };
+
+        let main_changed = self.egress_interrupted || self.last_egress_sig.as_ref() != Some(&new_sig);
+        self.last_egress_sig = Some(new_sig);
+        self.egress_interrupted = false;
+
+        if !main_changed && !(fb_changed && !self.cfg.bypass_macs.is_empty()) {
+            return;
+        }
+
+        let subnets: Vec<DownstreamSubnet> = topo
+            .downstreams
+            .iter()
+            .filter_map(|d| DownstreamSubnet::parse(&d.subnet, &d.ipv4))
+            .collect();
+        if subnets.is_empty() {
+            return;
+        }
+
+        // Preserve bypass clients' active flows if only the VPN path changed (not fallback WAN).
+        let skip_ips: Vec<Ipv4Addr> = if main_changed && !fb_changed {
+            clients
+                .iter()
+                .filter(|c| c.bypass && !c.blocked)
+                .flat_map(|c| c.ipv4.iter().filter_map(|ip| ip.parse::<Ipv4Addr>().ok()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        match conntrack::flush_downstream_flows(&subnets, &skip_ips) {
+            Ok(stats) if stats.deleted > 0 => {
+                self.logger.log(
+                    "info",
+                    format!(
+                        "flushed {} stale hotspot conntrack entries ({} scanned)",
+                        stats.deleted, stats.scanned
+                    ),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.logger
+                    .log("debug", format!("conntrack selective flush skipped: {e}"));
+            }
+        }
+    }
+
+    async fn sync_dns_upstream(
+        &mut self,
+        topo: &Topology,
+        effective_leak: bool,
+        bypass_upstream: Option<&UpstreamInfo>,
+        force_refresh: bool,
+    ) {
+        let timeout = Duration::from_millis(self.cfg.dns.timeout_ms);
+
+        // 1. Primary (tunnel) DNS upstream
         let selected = if !topo.upstreams.is_empty() {
             Some(&topo.upstreams[0])
-        } else if !self.cfg.leak_protection {
+        } else if !effective_leak {
             topo.fallback.as_ref()
         } else {
             None
         };
+        match selected {
+            Some(up) => {
+                let custom = self.cfg.dns.upstream_servers.clone();
+                let target = self
+                    .build_dns_target(up, &custom, timeout, force_refresh, true)
+                    .await;
+                self.dns_mgr.set_upstream(target);
+            }
+            None => {
+                self.dns_mgr.set_upstream(UpstreamTarget {
+                    timeout,
+                    ..Default::default()
+                });
+            }
+        }
 
-        let timeout = Duration::from_millis(self.cfg.dns.timeout_ms);
-        let Some(up) = selected else {
-            self.dns_mgr.set_upstream(UpstreamTarget {
-                timeout,
-                ..Default::default()
-            });
-            return;
-        };
+        // 2. Direct (bypass MAC) DNS upstream
+        match bypass_upstream {
+            Some(fb) => {
+                let target = self
+                    .build_dns_target(fb, &[], timeout, force_refresh, false)
+                    .await;
+                self.dns_mgr.set_direct_upstream(target);
+            }
+            None => {
+                self.dns_mgr.set_direct_upstream(UpstreamTarget {
+                    timeout,
+                    ..Default::default()
+                });
+            }
+        }
+    }
 
-        if !self.cfg.dns.upstream_servers.is_empty() {
-            let servers: Vec<SocketAddr> = self
-                .cfg
-                .dns
-                .upstream_servers
+    async fn build_dns_target(
+        &mut self,
+        up: &UpstreamInfo,
+        custom_servers: &[String],
+        timeout: Duration,
+        force_refresh: bool,
+        track_primary: bool,
+    ) -> UpstreamTarget {
+        if !custom_servers.is_empty() {
+            let servers: Vec<SocketAddr> = custom_servers
                 .iter()
                 .filter_map(|s| s.parse().ok())
                 .collect();
-            self.dns_mgr.set_upstream(UpstreamTarget {
+            return UpstreamTarget {
                 interface: up.interface.clone(),
                 net_id: up.net_id,
                 servers,
                 timeout,
-            });
-            return;
+            };
         }
 
         let key = DnsCacheKey {
@@ -1252,8 +1629,13 @@ impl DaemonState {
             ifindex: up.ifindex,
             net_id: up.net_id,
         };
-        let upstream_changed = self.last_dns_up.as_ref() != Some(&key);
-        self.last_dns_up = Some(key.clone());
+        let upstream_changed = if track_primary {
+            let changed = self.last_dns_up.as_ref() != Some(&key);
+            self.last_dns_up = Some(key.clone());
+            changed
+        } else {
+            false
+        };
 
         let discovered = if !force_refresh && self.dns_cache.contains_key(&key) {
             self.dns_cache[&key].clone()
@@ -1273,14 +1655,16 @@ impl DaemonState {
             self.dns_cache.insert(key.clone(), d.clone());
 
             // One-shot delayed refresh if ConnectivityService lagged slightly behind netlink
-            if upstream_changed && d.servers.is_empty() && android::is_android() {
+            if upstream_changed
+                && d.servers.is_empty()
+                && android::is_android()
+                && !self.conn_recheck_armed
+            {
+                self.conn_recheck_armed = true;
                 let tx = self.tx.clone();
                 tokio::spawn(async move {
                     time::sleep(Duration::from_millis(1500)).await;
-                    let _ = tx
-                        .try_send(ControlMsg::Reconcile {
-                            force_refresh: true,
-                        });
+                    let _ = tx.try_send(ControlMsg::ConnRecheck);
                 });
             }
             d
@@ -1310,12 +1694,12 @@ impl DaemonState {
             }
         }
 
-        self.dns_mgr.set_upstream(UpstreamTarget {
+        UpstreamTarget {
             interface: up.interface.clone(),
             net_id,
             servers,
             timeout,
-        });
+        }
     }
 
     fn log_transition(&self, mode: &str, topo: &Topology, ipv6_mode: &str) {
@@ -1366,9 +1750,33 @@ impl DaemonState {
     }
 }
 
+fn compute_topo_sig(raw: &RawSnapshot) -> TopoSig {
+    let mut links: Vec<(u32, String, bool)> = raw
+        .links
+        .iter()
+        .map(|l| (l.index, l.name.clone(), l.oper_up))
+        .collect();
+    links.sort_unstable();
+
+    let mut vpn_rule_tables: Vec<u32> = raw
+        .rules_v4
+        .iter()
+        .chain(raw.rules_v6.iter())
+        .filter(|r| r.has_uid_range && r.table > 0 && r.priority >= 10_000)
+        .map(|r| r.table)
+        .collect();
+    vpn_rule_tables.sort_unstable();
+    vpn_rule_tables.dedup();
+
+    TopoSig {
+        links,
+        vpn_rule_tables,
+    }
+}
+
 fn wrap_downstreams(
     downs: &[DownstreamInfo],
-    ports: &HashMap<String, ListenerPorts>,
+    ports: &HashMap<String, DnsPorts>,
 ) -> Vec<DownstreamStatus> {
     downs
         .iter()
@@ -1376,8 +1784,10 @@ fn wrap_downstreams(
             let lp = ports.get(&d.interface).copied().unwrap_or_default();
             DownstreamStatus {
                 info: d.clone(),
-                dns_udp_port: lp.udp,
-                dns_tcp_port: lp.tcp,
+                dns_udp_port: lp.tunnel.udp,
+                dns_tcp_port: lp.tunnel.tcp,
+                dns_direct_udp_port: lp.direct.udp,
+                dns_direct_tcp_port: lp.direct.tcp,
             }
         })
         .collect()
@@ -1402,7 +1812,7 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::netstate::NeighInfo;
+    use crate::netstate::{LinkInfo, NeighInfo, RuleInfo};
 
     #[test]
     fn logger_ring_and_level_filter() {
@@ -1421,7 +1831,7 @@ mod tests {
     }
 
     #[test]
-    fn build_clients_aggregates_and_flags_blocked() {
+    fn build_clients_aggregates_and_flags_blocked_and_bypass() {
         let topo = Topology {
             downstreams: vec![DownstreamInfo {
                 interface: "wlan2".into(),
@@ -1458,13 +1868,56 @@ mod tests {
             ..Default::default()
         };
 
-        let clients = build_clients(&topo, &["aa:bb:cc:dd:ee:02".into()]);
+        let clients = build_clients(
+            &topo,
+            &["aa:bb:cc:dd:ee:02".into()],
+            &["9e:4e:eb:e5:47:aa".into()],
+        );
         assert_eq!(clients.len(), 2);
         assert_eq!(clients[0].mac, "9e:4e:eb:e5:47:aa");
         assert!(!clients[0].blocked);
+        assert!(clients[0].bypass);
         assert_eq!(clients[0].state, "REACHABLE");
         assert_eq!(clients[1].mac, "aa:bb:cc:dd:ee:02");
         assert!(clients[1].blocked);
+        assert!(!clients[1].bypass);
         assert_eq!(clients[1].state, "STALE");
+    }
+
+    #[test]
+    fn topo_sig_detects_link_and_vpn_rule_changes() {
+        let mut raw = RawSnapshot {
+            links: vec![LinkInfo {
+                index: 10,
+                name: "wlan0".into(),
+                oper_up: true,
+                is_loopback: false,
+                is_point_to_point: false,
+                mtu: 1500,
+                ipv4_addrs: Vec::new(),
+                ipv6_addrs: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let s1 = compute_topo_sig(&raw);
+        assert_eq!(s1, compute_topo_sig(&raw));
+
+        raw.rules_v4.push(RuleInfo {
+            family: Family::V4,
+            priority: 12000,
+            iif_name: String::new(),
+            oif_name: String::new(),
+            table: 1083,
+            mark: 0,
+            mask: 0,
+            has_mask: false,
+            has_uid_range: true,
+            uid_start: 10000,
+            uid_end: 19999,
+            invert: false,
+            action: PolicyAction::ToTable,
+        });
+        let s2 = compute_topo_sig(&raw);
+        assert_ne!(s1, s2);
     }
 }

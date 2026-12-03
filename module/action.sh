@@ -3,7 +3,7 @@ MODDIR="${0%/*}"
 BIN="$MODDIR/bin/vpnhotspotd"
 DATA_DIR="/data/adb/vpnhotspot"
 
-echo "=== VPN Hotspot (Rust) ==="
+echo "=== TunHotspot (Rust) ==="
 
 if [ ! -S "$DATA_DIR/daemon.sock" ]; then
   echo "Daemon not running; starting..."

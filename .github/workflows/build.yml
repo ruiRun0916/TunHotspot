@@ -38,12 +38,12 @@ jobs:
       - name: Upload Module Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vpnhotspot-ksu-module
-          path: dist/vpnhotspot-ksu-*.zip
+          name: tunhotspot-ksu-module
+          path: dist/tunhotspot-ksu-*.zip
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: dist/vpnhotspot-ksu-*.zip
+          files: dist/tunhotspot-ksu-*.zip

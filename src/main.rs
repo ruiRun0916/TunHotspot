@@ -1,8 +1,10 @@
 mod android;
 mod config;
+mod conntrack;
 mod daemon;
 mod dnsproxy;
 mod firewall;
+mod module_status;
 mod netstate;
 
 use std::collections::HashSet;
@@ -99,6 +101,8 @@ fn dispatch(args: Vec<String>) -> Result<(), String> {
         "config" => cmd_config(&paths, sub),
         "block" => cmd_block(&paths, sub, true),
         "unblock" => cmd_block(&paths, sub, false),
+        "bypass" => cmd_bypass(&paths, sub, true),
+        "unbypass" => cmd_bypass(&paths, sub, false),
         "interfaces" => cmd_interfaces(&paths, has_flag(sub, "--json")),
         "logs" => cmd_logs(&paths, sub),
         "version" | "-v" | "--version" => {
@@ -125,7 +129,7 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 fn print_usage() {
     println!(
-        r#"vpnhotspotd {VERSION} (Rust) - KernelSU VPN Hotspot Daemon
+        r#"vpnhotspotd {VERSION} (Rust) - TunHotspot KernelSU Daemon
 
 Usage:
   vpnhotspotd [global flags] <command> [args]
@@ -140,8 +144,8 @@ Commands:
   start [--json]               Start daemon in background if not running
   stop                         Gracefully stop daemon and clean rules
   restart                      Restart daemon
-  status [--json] [--refresh]  Show live VPN/hotspot/DNS/client status
-  toggle|enable|disable        Toggle or set VPN hotspot sharing enabled state
+  status [--json] [--refresh]  Show live tunnel/hotspot/DNS/client status
+  toggle|enable|disable        Toggle or set hotspot sharing enabled state
   reload                       Reload config.json into running daemon
   clean [--json]               Deterministically remove all rules and chains
   config get                   Print current config.json
@@ -149,6 +153,8 @@ Commands:
   config reset                 Reset config.json to defaults
   block <mac>                  Block a hotspot client MAC
   unblock <mac>                Unblock a hotspot client MAC
+  bypass <mac>                 Route a hotspot client MAC directly via WAN (skip tunnel)
+  unbypass <mac>               Restore a hotspot client MAC back to tunnel sharing
   interfaces [--json]          List network interfaces and detected roles
   logs [--lines N] [--json]    Show recent daemon logs
   version                      Print version"#
@@ -203,9 +209,12 @@ fn cmd_start(paths: &DaemonPaths, as_json: bool) -> Result<(), String> {
 
 fn cmd_stop(paths: &DaemonPaths) -> Result<(), String> {
     if ipc_call(&paths.socket_path, &IpcRequest::Stop).is_ok() {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
-            if ipc_call(&paths.socket_path, &IpcRequest::Status { refresh: false }).is_err() {
+            if !paths.pid_path.exists()
+                && !paths.socket_path.exists()
+                && ipc_call(&paths.socket_path, &IpcRequest::Status { refresh: false }).is_err()
+            {
                 println!("vpnhotspotd stopped");
                 return Ok(());
             }
@@ -218,7 +227,10 @@ fn cmd_stop(paths: &DaemonPaths) -> Result<(), String> {
                 unsafe {
                     libc::kill(pid, libc::SIGTERM);
                 }
-                thread::sleep(Duration::from_millis(250));
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline && paths.pid_path.exists() {
+                    thread::sleep(Duration::from_millis(80));
+                }
             }
         }
     }
@@ -335,7 +347,7 @@ fn cmd_config(paths: &DaemonPaths, sub: &[String]) -> Result<(), String> {
             if let Ok(val) = ipc_call(
                 &paths.socket_path,
                 &IpcRequest::SetConfig {
-                    config: cfg.clone(),
+                    config: Box::new(cfg.clone()),
                 },
             ) {
                 println!(
@@ -357,7 +369,7 @@ fn cmd_config(paths: &DaemonPaths, sub: &[String]) -> Result<(), String> {
             if let Ok(val) = ipc_call(
                 &paths.socket_path,
                 &IpcRequest::SetConfig {
-                    config: cfg.clone(),
+                    config: Box::new(cfg.clone()),
                 },
             ) {
                 println!(
@@ -403,6 +415,41 @@ fn cmd_block(paths: &DaemonPaths, sub: &[String], block: bool) -> Result<(), Str
         }
     } else {
         cfg.blocked_macs.retain(|m| m != &mac);
+    }
+    config::save(&paths.config_path, &cfg)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_bypass(paths: &DaemonPaths, sub: &[String], bypass: bool) -> Result<(), String> {
+    let raw_mac = sub
+        .first()
+        .ok_or("usage: vpnhotspotd bypass|unbypass <mac>")?;
+    let mac = config::normalize_mac(raw_mac)?;
+
+    let req = if bypass {
+        IpcRequest::Bypass { mac: mac.clone() }
+    } else {
+        IpcRequest::Unbypass { mac: mac.clone() }
+    };
+    if let Ok(val) = ipc_call(&paths.socket_path, &req) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let mut cfg = config::load(&paths.config_path)?;
+    if bypass {
+        if !cfg.bypass_macs.contains(&mac) {
+            cfg.bypass_macs.push(mac);
+        }
+    } else {
+        cfg.bypass_macs.retain(|m| m != &mac);
     }
     config::save(&paths.config_path, &cfg)?;
     println!(
@@ -517,7 +564,7 @@ fn build_offline_status(paths: &DaemonPaths) -> Status {
                 st.upstreams = topo.upstreams.clone();
                 st.fallback = topo.fallback.clone();
                 st.interfaces = topo.interfaces.clone();
-                st.clients = build_clients(&topo, &cfg.blocked_macs);
+                st.clients = build_clients(&topo, &cfg.blocked_macs, &cfg.bypass_macs);
                 st.downstreams = topo
                     .downstreams
                     .into_iter()
@@ -525,12 +572,18 @@ fn build_offline_status(paths: &DaemonPaths) -> Status {
                         info,
                         dns_udp_port: 0,
                         dns_tcp_port: 0,
+                        dns_direct_udp_port: 0,
+                        dns_direct_tcp_port: 0,
                     })
                     .collect();
             }
         }
         if android::is_android() {
             st.tether_offload_disabled = android::get_tether_offload_disabled().await.ok();
+        }
+        if let Some((c, m)) = android::conntrack_usage() {
+            st.conntrack_count = Some(c);
+            st.conntrack_max = Some(m);
         }
         st
     })
@@ -588,9 +641,9 @@ fn print_status_value(val: &serde_json::Value, as_json: bool) -> Result<(), Stri
         })
         .unwrap_or_default();
     if ups.is_empty() {
-        println!("VPN:        none");
+        println!("Tunnel:     none");
     } else {
-        println!("VPN:        {}", ups.join(", "));
+        println!("Tunnel:     {}", ups.join(", "));
     }
 
     if let Some(fb) = val.get("fallback").filter(|v| !v.is_null()) {
@@ -626,7 +679,14 @@ fn print_status_value(val: &serde_json::Value, as_json: bool) -> Result<(), Stri
 
     let dns_total = val["dns"]["total_queries"].as_u64().unwrap_or(0);
     let dns_fail = val["dns"]["failed_queries"].as_u64().unwrap_or(0);
-    println!("DNS Proxy:  queries={dns_total} failed={dns_fail}");
+    let dns_consec = val["dns"]["consecutive_failures"].as_u64().unwrap_or(0);
+    println!("DNS Proxy:  queries={dns_total} failed={dns_fail} streak_fail={dns_consec}");
+    if let (Some(ct_c), Some(ct_m)) = (
+        val.get("conntrack_count").and_then(|v| v.as_u64()),
+        val.get("conntrack_max").and_then(|v| v.as_u64()),
+    ) {
+        println!("Conntrack:  {ct_c} / {ct_m}");
+    }
     let client_count = val
         .get("clients")
         .and_then(|v| v.as_array())

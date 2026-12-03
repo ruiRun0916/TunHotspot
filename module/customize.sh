@@ -2,7 +2,7 @@
 SKIPUNZIP=0
 
 ui_print "========================================"
-ui_print "  VPN Hotspot (Rust) - KernelSU Module"
+ui_print "  TunHotspot (Rust) - KernelSU Module"
 ui_print "========================================"
 
 BIN_DIR="$MODPATH/bin"
@@ -56,6 +56,11 @@ if [ ! -f "$DATA_DIR/config.json" ]; then
   "downstream_include": [],
   "downstream_exclude": [],
   "blocked_macs": [],
+  "bypass_macs": [],
+  "vpn_grace_seconds": 3,
+  "flush_conntrack": true,
+  "ttl_fix": 0,
+  "module_status": true,
   "dns": {
     "enabled": true,
     "hijack_all": false,
@@ -64,7 +69,8 @@ if [ ! -f "$DATA_DIR/config.json" ]; then
       "1.1.1.1:53",
       "8.8.8.8:53"
     ],
-    "timeout_ms": 3000
+    "timeout_ms": 3000,
+    "fake_ip_ttl": 10
   },
   "log_level": "info"
 }

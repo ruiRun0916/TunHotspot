@@ -13,6 +13,7 @@
   let currentConfig = null;
   let selectedIPv6 = 'block';
   let activeTab = 'dashboard';
+  let showAllIfaces = false;
   let toastTimer = null;
 
   function ksuExec(command, options = {}) {
@@ -98,12 +99,19 @@
     return String(str || '').split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean);
   }
 
+  function parseIntRange(id, fallback, min, max) {
+    const raw = parseInt(document.getElementById(id).value, 10);
+    if (Number.isNaN(raw)) return fallback;
+    return Math.min(max, Math.max(min, raw));
+  }
+
   function modeInfo(st) {
     if (!st.running) return { text: '守护进程未运行', dot: 'dot-red', tone: 'tone-red' };
     switch (st.effective_mode) {
-      case 'vpn':      return { text: 'VPN 热点共享中', dot: 'dot-green', tone: 'tone-green' };
-      case 'fallback': return { text: 'VPN 已断开 · 回退直连', dot: 'dot-amber', tone: 'tone-amber' };
-      case 'blocked':  return { text: 'VPN 已断开 · 防泄漏阻断', dot: 'dot-red', tone: 'tone-red' };
+      case 'vpn':      return { text: '隧道热点共享中', dot: 'dot-green', tone: 'tone-green' };
+      case 'grace':    return { text: '代理重连宽限中 · 暂阻断', dot: 'dot-amber', tone: 'tone-amber' };
+      case 'fallback': return { text: '代理已断开 · 回退直连', dot: 'dot-amber', tone: 'tone-amber' };
+      case 'blocked':  return { text: '代理已断开 · 防泄漏阻断', dot: 'dot-red', tone: 'tone-red' };
       case 'idle':     return { text: '待机中 · 等待开启热点', dot: 'dot-blue', tone: 'tone-blue' };
       case 'disabled': return { text: '已暂停共享', dot: 'dot-gray', tone: 'tone-neutral' };
       default:         return { text: st.effective_mode || '未知', dot: 'dot-gray', tone: 'tone-neutral' };
@@ -114,7 +122,7 @@
     const rss = formatRSS(st.rss_kb);
     const rt = (st.runtime || 'rust').toUpperCase();
     document.getElementById('version-badge').textContent =
-      `${st.version || 'v2.0.2'} · ${rt}${rss ? ` · ${rss}` : ''}${st.android_sdk ? ` · SDK ${st.android_sdk}` : ''}`;
+      `${st.version || 'v2.1.0'} · ${rt}${rss ? ` · ${rss}` : ''}${st.android_sdk ? ` · SDK ${st.android_sdk}` : ''}`;
 
     const mi = modeInfo(st);
     const heroCard = document.getElementById('hero-card');
@@ -144,7 +152,7 @@
       alertEl.classList.add('hidden');
     }
 
-    // VPN metric
+    // Tunnel metric
     const ups = Array.isArray(st.upstreams) ? st.upstreams : [];
     const vpnPill = document.getElementById('vpn-state-pill');
     if (ups.length > 0) {
@@ -156,7 +164,7 @@
     } else {
       vpnPill.textContent = '未连接';
       vpnPill.className = 'pill pill-muted';
-      document.getElementById('stat-vpn').textContent = '无 VPN';
+      document.getElementById('stat-vpn').textContent = '无隧道';
       document.getElementById('stat-vpn-sub').textContent = '打开代理 App 后自动识别';
     }
 
@@ -184,8 +192,13 @@
     document.getElementById('kv-fallback').textContent = st.fallback
       ? `${st.fallback.interface} (表 ${st.fallback.table})`
       : '无';
+    const graceSec = cfg && typeof cfg.vpn_grace_seconds === 'number' ? cfg.vpn_grace_seconds : 3;
     document.getElementById('kv-leak').textContent =
-      cfg && cfg.leak_protection ? '防泄漏断网' : '回退普通网络';
+      cfg && cfg.leak_protection
+        ? '防泄漏断网'
+        : graceSec > 0
+          ? `回退普通网络 (${graceSec}s 宽限)`
+          : '回退普通网络';
     document.getElementById('kv-offload').textContent =
       st.tether_offload_disabled === true
         ? '已禁用 (正常)'
@@ -194,13 +207,29 @@
           : '未知';
 
     const dns = st.dns || {};
+    const consec = dns.consecutive_failures || 0;
     document.getElementById('kv-dns-stats').textContent =
-      `${dns.total_queries || 0} 次 · 失败 ${dns.failed_queries || 0}`;
+      `${dns.total_queries || 0} 次 · 失败 ${dns.failed_queries || 0}${consec >= 3 ? ` (连续失败 ${consec})` : ''}`;
+
+    const ctEl = document.getElementById('kv-conntrack');
+    if (typeof st.conntrack_count === 'number' && typeof st.conntrack_max === 'number' && st.conntrack_max > 0) {
+      const pct = Math.round((st.conntrack_count * 100) / st.conntrack_max);
+      ctEl.textContent = `${st.conntrack_count} / ${st.conntrack_max} (${pct}%)`;
+    } else {
+      ctEl.textContent = '—';
+    }
 
     const dnsEl = document.getElementById('kv-dns-servers');
     const servers = Array.isArray(dns.servers) ? dns.servers : [];
-    dnsEl.innerHTML = servers.length > 0
-      ? servers.map((s) => `<span class="tag">${esc(s)}</span>`).join('')
+    const directServers = Array.isArray(dns.direct_servers) ? dns.direct_servers : [];
+    const dnsTags = servers.map((s) => `<span class="tag">${esc(s)}</span>`);
+    if (directServers.length > 0) {
+      dnsTags.push(
+        ...directServers.map((s) => `<span class="tag tag-down">直连 ${esc(s)}</span>`)
+      );
+    }
+    dnsEl.innerHTML = dnsTags.length > 0
+      ? dnsTags.join('')
       : '<span class="tag tag-muted">待上游就绪</span>';
 
     // Downstreams list (tidy non-breaking tags)
@@ -218,6 +247,7 @@
         ];
         if (d.dns_udp_port) tags.push(`<span class="tag">UDP :${d.dns_udp_port}</span>`);
         if (d.dns_tcp_port) tags.push(`<span class="tag">TCP :${d.dns_tcp_port}</span>`);
+        if (d.dns_direct_udp_port) tags.push(`<span class="tag tag-down">直连DNS :${d.dns_direct_udp_port}</span>`);
         return `
           <div class="item-row">
             <div class="item-main">
@@ -257,16 +287,40 @@
               <div class="item-title">
                 <span class="${c.hostname ? '' : 'mono'}">${title}</span>
                 <span class="pill ${statePill}">${esc(c.state)}</span>
+                ${c.bypass && !c.blocked ? '<span class="pill pill-amber">直连</span>' : ''}
                 ${c.blocked ? '<span class="pill pill-red">已拉黑</span>' : ''}
               </div>
               <div class="tag-wrap">${tags.join('')}</div>
             </div>
-            <button class="btn btn-small ${c.blocked ? 'btn-tonal' : 'btn-danger-tonal'}"
-              data-mac="${esc(c.mac)}" data-action="${c.blocked ? 'unblock' : 'block'}">
-              ${c.blocked ? '解封' : '拉黑'}
-            </button>
+            <div class="inline-actions">
+              <button class="btn btn-small ${c.bypass ? 'btn-amber-tonal' : 'btn-tonal'}"
+                data-mac="${esc(c.mac)}" data-action="${c.bypass ? 'unbypass' : 'bypass'}">
+                ${c.bypass ? '走代理' : '直连'}
+              </button>
+              <button class="btn btn-small ${c.blocked ? 'btn-tonal' : 'btn-danger-tonal'}"
+                data-mac="${esc(c.mac)}" data-action="${c.blocked ? 'unblock' : 'block'}">
+                ${c.blocked ? '解封' : '拉黑'}
+              </button>
+            </div>
           </div>`;
       }).join('');
+    }
+
+    const bypass = (cfg && Array.isArray(cfg.bypass_macs)) ? cfg.bypass_macs : [];
+    document.getElementById('bypass-count').textContent = String(bypass.length);
+    const bypEl = document.getElementById('bypass-list');
+    if (bypass.length === 0) {
+      bypEl.className = 'empty-state';
+      bypEl.textContent = '暂无直连绕过设备，默认全部走隧道';
+    } else {
+      bypEl.className = '';
+      bypEl.innerHTML = bypass.map((mac) => `
+        <div class="item-row">
+          <div class="item-main">
+            <div class="item-title mono" style="margin:0">${esc(mac)}</div>
+          </div>
+          <button class="btn btn-small btn-tonal" data-mac="${esc(mac)}" data-action="unbypass">走代理</button>
+        </div>`).join('');
     }
 
     const blocked = (cfg && Array.isArray(cfg.blocked_macs)) ? cfg.blocked_macs : [];
@@ -295,16 +349,55 @@
     document.getElementById('ipv6-hint').textContent = IPV6_HINTS[selectedIPv6];
   }
 
+  function renderIfaceChips(st) {
+    const chipsEl = document.getElementById('iface-chips');
+    const toggleBtn = document.getElementById('btn-toggle-ifaces');
+    const allIfaces = (st && Array.isArray(st.interfaces)) ? st.interfaces : [];
+    const activeIfaces = allIfaces.filter((i) =>
+      i.role !== 'other' || (i.up && ((i.ipv4 && i.ipv4.length > 0) || (i.ipv6 && i.ipv6.length > 0)))
+    );
+    const hiddenCount = Math.max(0, allIfaces.length - activeIfaces.length);
+    if (toggleBtn) {
+      toggleBtn.textContent = showAllIfaces
+        ? '仅看活跃'
+        : hiddenCount > 0
+          ? `显示全部 (+${hiddenCount})`
+          : '显示全部';
+      toggleBtn.classList.toggle('hidden', hiddenCount === 0 && !showAllIfaces);
+    }
+
+    const shown = showAllIfaces || activeIfaces.length === 0 ? allIfaces : activeIfaces;
+    chipsEl.innerHTML = shown.length === 0
+      ? '<span class="tag tag-muted">暂无网卡信息</span>'
+      : shown.map((iface) => {
+          const cls = iface.role === 'vpn'
+            ? 'tag tag-btn tag-vpn'
+            : iface.role === 'downstream'
+              ? 'tag tag-btn tag-down'
+              : 'tag tag-btn';
+          const tag = iface.role !== 'other' ? ` · ${iface.role}` : (!iface.up ? ' · down' : '');
+          return `<button type="button" class="${cls}" data-iface="${esc(iface.name)}">${esc(iface.name)}${tag}</button>`;
+        }).join('');
+  }
+
   function renderSettings(st, cfg) {
     if (!cfg) return;
     document.getElementById('cfg-leak').checked = Boolean(cfg.leak_protection);
     document.getElementById('cfg-offload').checked = Boolean(cfg.disable_tether_offload);
     document.getElementById('cfg-mss').checked = Boolean(cfg.clamp_mss);
+    document.getElementById('cfg-flush-ct').checked = cfg.flush_conntrack !== false;
+    document.getElementById('cfg-module-status').checked = cfg.module_status !== false;
+    document.getElementById('cfg-grace').value =
+      typeof cfg.vpn_grace_seconds === 'number' ? cfg.vpn_grace_seconds : 3;
+    document.getElementById('cfg-ttl-fix').value =
+      typeof cfg.ttl_fix === 'number' ? cfg.ttl_fix : 0;
     setIPv6Segment(cfg.ipv6_mode || 'block');
 
     const dns = cfg.dns || {};
     document.getElementById('cfg-dns-enabled').checked = Boolean(dns.enabled);
     document.getElementById('cfg-dns-hijack').checked = Boolean(dns.hijack_all);
+    document.getElementById('cfg-fake-ip-ttl').value =
+      typeof dns.fake_ip_ttl === 'number' ? dns.fake_ip_ttl : 10;
     document.getElementById('cfg-dns-upstream').value = (dns.upstream_servers || []).join(', ');
     document.getElementById('cfg-dns-fallback').value = (dns.fallback_servers || []).join(', ');
     document.getElementById('cfg-dns-timeout').value = dns.timeout_ms || 3000;
@@ -315,19 +408,7 @@
     document.getElementById('cfg-down-exc').value = (cfg.downstream_exclude || []).join(', ');
     document.getElementById('cfg-loglevel').value = cfg.log_level || 'info';
 
-    const chipsEl = document.getElementById('iface-chips');
-    const ifaces = (st && Array.isArray(st.interfaces)) ? st.interfaces : [];
-    chipsEl.innerHTML = ifaces.length === 0
-      ? '<span class="tag tag-muted">暂无网卡信息</span>'
-      : ifaces.map((iface) => {
-          const cls = iface.role === 'vpn'
-            ? 'tag tag-btn tag-vpn'
-            : iface.role === 'downstream'
-              ? 'tag tag-btn tag-down'
-              : 'tag tag-btn';
-          const tag = iface.role !== 'other' ? ` · ${iface.role}` : '';
-          return `<button type="button" class="${cls}" data-iface="${esc(iface.name)}">${esc(iface.name)}${tag}</button>`;
-        }).join('');
+    renderIfaceChips(st);
   }
 
   async function refreshAll(force = false) {
@@ -392,6 +473,11 @@
       if (btn) setIPv6Segment(btn.dataset.value);
     });
 
+    document.getElementById('btn-toggle-ifaces').addEventListener('click', () => {
+      showAllIfaces = !showAllIfaces;
+      renderIfaceChips(currentStatus);
+    });
+
     document.getElementById('btn-refresh').addEventListener('click', async () => {
       await refreshAll(true);
       if (activeTab === 'logs') await refreshLogs();
@@ -403,7 +489,7 @@
       try {
         await runJSON(want ? 'enable --json' : 'disable --json');
         await refreshAll(false);
-        showToast(want ? '已启用 VPN 热点共享' : '已暂停 VPN 热点共享');
+        showToast(want ? '已启用热点共享' : '已暂停热点共享');
       } catch (err) {
         e.target.checked = !want;
         showToast(`操作失败: ${err.message}`);
@@ -451,10 +537,17 @@
       const mac = btn.dataset.mac;
       const action = btn.dataset.action;
       if (!/^[0-9a-f:]{17}$/i.test(mac)) return;
+      if (!['block', 'unblock', 'bypass', 'unbypass'].includes(action)) return;
       try {
         await runJSON(`${action} ${mac}`);
         await refreshAll(false);
-        showToast(action === 'block' ? `已拉黑 ${mac}` : `已解除拉黑 ${mac}`);
+        const toastMap = {
+          block: `已拉黑 ${mac}`,
+          unblock: `已解除拉黑 ${mac}`,
+          bypass: `已设为直连绕过 ${mac}`,
+          unbypass: `已恢复走代理 ${mac}`,
+        };
+        showToast(toastMap[action]);
       } catch (err) {
         showToast(`操作失败: ${err.message}`);
       }
@@ -473,23 +566,32 @@
     });
 
     document.getElementById('btn-save-cfg').addEventListener('click', async () => {
+      const baseCfg = currentConfig || {};
       const nextCfg = {
-        enabled: currentConfig ? Boolean(currentConfig.enabled) : true,
+        ...baseCfg,
+        enabled: baseCfg.enabled !== undefined ? Boolean(baseCfg.enabled) : true,
         leak_protection: document.getElementById('cfg-leak').checked,
         disable_tether_offload: document.getElementById('cfg-offload').checked,
         ipv6_mode: selectedIPv6,
         clamp_mss: document.getElementById('cfg-mss').checked,
+        flush_conntrack: document.getElementById('cfg-flush-ct').checked,
+        module_status: document.getElementById('cfg-module-status').checked,
+        vpn_grace_seconds: parseIntRange('cfg-grace', 3, 0, 30),
+        ttl_fix: parseIntRange('cfg-ttl-fix', 0, 0, 255),
         upstream_interfaces: splitCSV(document.getElementById('cfg-upstreams').value),
         fallback_interfaces: splitCSV(document.getElementById('cfg-fallbacks').value),
         downstream_include: splitCSV(document.getElementById('cfg-down-inc').value),
         downstream_exclude: splitCSV(document.getElementById('cfg-down-exc').value),
-        blocked_macs: (currentConfig && currentConfig.blocked_macs) || [],
+        blocked_macs: Array.isArray(baseCfg.blocked_macs) ? baseCfg.blocked_macs : [],
+        bypass_macs: Array.isArray(baseCfg.bypass_macs) ? baseCfg.bypass_macs : [],
         dns: {
+          ...(baseCfg.dns || {}),
           enabled: document.getElementById('cfg-dns-enabled').checked,
           hijack_all: document.getElementById('cfg-dns-hijack').checked,
+          fake_ip_ttl: parseIntRange('cfg-fake-ip-ttl', 10, 0, 3600),
           upstream_servers: splitCSV(document.getElementById('cfg-dns-upstream').value),
           fallback_servers: splitCSV(document.getElementById('cfg-dns-fallback').value),
-          timeout_ms: parseInt(document.getElementById('cfg-dns-timeout').value, 10) || 3000,
+          timeout_ms: parseIntRange('cfg-dns-timeout', 3000, 500, 30000),
         },
         log_level: document.getElementById('cfg-loglevel').value,
       };

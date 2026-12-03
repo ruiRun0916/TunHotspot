@@ -25,9 +25,14 @@ pub fn explicit_net_mark(net_id: u32) -> u32 {
     FWMARK_PROTECTED_FROM_VPN | FWMARK_EXPLICITLY_SELECTED | (net_id & FWMARK_NET_ID_MASK)
 }
 
+/// fwmark bit set (mangle PREROUTING, by client MAC) on packets from hotspot clients that
+/// should bypass the tunnel. Bit 26 is outside netd's Fwmark layout (bits 0-20).
+pub const BYPASS_MARK: u32 = 0x0400_0000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RulePriorities {
     pub local_network: u32,
+    pub bypass: u32,
     pub primary: u32,
     pub fallback: u32,
     pub disable_system: u32,
@@ -39,6 +44,7 @@ impl RulePriorities {
         if sdk > 0 && sdk < 31 {
             Self {
                 local_network: 17000,
+                bypass: 17650,
                 primary: 17700,
                 fallback: 17800,
                 disable_system: 17900,
@@ -47,6 +53,7 @@ impl RulePriorities {
         } else {
             Self {
                 local_network: 20000,
+                bypass: 20650,
                 primary: 20700,
                 fallback: 20800,
                 disable_system: 20900,
@@ -56,7 +63,16 @@ impl RulePriorities {
     }
 }
 
-pub const ALL_MANAGED_PRIORITIES: [u32; 6] = [17700, 17800, 17900, 20700, 20800, 20900];
+pub const ALL_MANAGED_PRIORITIES: [u32; 8] =
+    [17650, 17700, 17800, 17900, 20650, 20700, 20800, 20900];
+
+/// Reads the kernel connection-tracking fill level (count, max), if available.
+pub fn conntrack_usage() -> Option<(u64, u64)> {
+    let read = |p: &str| -> Option<u64> { fs::read_to_string(p).ok()?.trim().parse().ok() };
+    let count = read("/proc/sys/net/netfilter/nf_conntrack_count")?;
+    let max = read("/proc/sys/net/netfilter/nf_conntrack_max")?;
+    Some((count, max))
+}
 
 pub fn is_android() -> bool {
     Path::new("/system/bin/getprop").exists()

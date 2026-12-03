@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <title>VPN Hotspot</title>
+  <title>TunHotspot</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -18,7 +18,7 @@
           </svg>
         </div>
         <div class="topbar-titles">
-          <h1>VPN Hotspot</h1>
+          <h1>TunHotspot</h1>
           <div id="version-badge" class="sub-badge">Rust · KSU</div>
         </div>
       </div>
@@ -44,7 +44,7 @@
               </div>
               <div id="hero-meta" class="hero-meta">检查 Root 守护进程中</div>
             </div>
-            <label class="switch" aria-label="启用 VPN 热点">
+            <label class="switch" aria-label="启用热点共享">
               <input type="checkbox" id="master-toggle" />
               <span class="slider"></span>
             </label>
@@ -59,7 +59,7 @@
         <div class="metric-grid">
           <div class="card metric-card">
             <div class="metric-head">
-              <span class="metric-label">上游代理 (VPN)</span>
+              <span class="metric-label">上游隧道</span>
               <span id="vpn-state-pill" class="pill pill-muted">未连接</span>
             </div>
             <div id="stat-vpn" class="metric-value mono">—</div>
@@ -99,6 +99,10 @@
               <span class="kv-key">DNS 转发</span>
               <span id="kv-dns-stats" class="kv-val mono">0 次 · 失败 0</span>
             </div>
+            <div class="kv-row">
+              <span class="kv-key">连接跟踪</span>
+              <span id="kv-conntrack" class="kv-val mono">—</span>
+            </div>
           </div>
 
           <div class="dns-block">
@@ -130,6 +134,14 @@
 
         <div class="card">
           <div class="card-header">
+            <h2>直连绕过设备（不走隧道）</h2>
+            <span id="bypass-count" class="pill pill-muted">0</span>
+          </div>
+          <div id="bypass-list" class="empty-state">暂无直连绕过设备，默认全部走隧道</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
             <h2>MAC 黑名单</h2>
             <span id="blocked-count" class="pill pill-muted">0</span>
           </div>
@@ -147,7 +159,7 @@
           <div class="setting-row">
             <div class="setting-text">
               <div class="setting-title">防泄漏断网 (Kill-Switch)</div>
-              <div class="setting-desc">开启后 VPN 断开自动阻断热点上网；关闭时回退普通网络</div>
+              <div class="setting-desc">开启后隧道断开自动阻断热点上网；关闭时回退普通网络</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="cfg-leak" />
@@ -177,6 +189,40 @@
             </label>
           </div>
 
+          <div class="setting-row">
+            <div class="setting-text">
+              <div class="setting-title">切换时清理连接跟踪</div>
+              <div class="setting-desc">切网或代理重连时清除热点旧 NAT 会话，避免客户端假死断网</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="cfg-flush-ct" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-text">
+              <div class="setting-title">模块列表显示实时状态</div>
+              <div class="setting-desc">在 KernelSU / Magisk 模块页实时展示当前共享状态</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="cfg-module-status" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="field">
+            <label for="cfg-grace">隧道断线宽限保护 (秒，0=关闭，最大 30)</label>
+            <input type="number" id="cfg-grace" min="0" max="30" step="1" />
+            <div class="field-hint">关闭防泄漏断网时生效：代理闪断重连期间短暂阻断，避免瞬间直连泄漏</div>
+          </div>
+
+          <div class="field">
+            <label for="cfg-ttl-fix">热点出口 TTL 伪装 (0=关闭，常用 64)</label>
+            <input type="number" id="cfg-ttl-fix" min="0" max="255" step="1" />
+            <div class="field-hint">统一改写热点发出数据包的 TTL，需内核支持 xt_TTL（不支持时自动跳过）</div>
+          </div>
+
           <div class="field">
             <label>IPv6 处理模式</label>
             <div id="ipv6-segment" class="segment" role="radiogroup" aria-label="IPv6 模式">
@@ -196,7 +242,7 @@
           <div class="setting-row">
             <div class="setting-text">
               <div class="setting-title">启用内置 DNS 代理</div>
-              <div class="setting-desc">接管热点网关 53 端口经由 VPN 转发，支持 Clash / sing-box</div>
+              <div class="setting-desc">接管热点网关 53 端口经由隧道转发，支持 Clash / sing-box</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="cfg-dns-enabled" />
@@ -216,12 +262,18 @@
           </div>
 
           <div class="field">
-            <label for="cfg-dns-upstream">自定义上游 DNS（留空自动探测 VPN DNS）</label>
+            <label for="cfg-fake-ip-ttl">Fake-IP DNS 缓存上限 (秒，0=不限制)</label>
+            <input type="number" id="cfg-fake-ip-ttl" min="0" max="3600" step="1" />
+            <div class="field-hint">缩短 198.18.0.0/15 等 Fake-IP 响应 TTL，代理重启后客户端快速重新解析</div>
+          </div>
+
+          <div class="field">
+            <label for="cfg-dns-upstream">自定义上游 DNS（留空自动探测隧道 DNS）</label>
             <input type="text" id="cfg-dns-upstream" placeholder="例如 172.19.0.2:53, 1.1.1.1:53" />
           </div>
 
           <div class="field">
-            <label for="cfg-dns-fallback">备用上游 DNS（经由 VPN 转发）</label>
+            <label for="cfg-dns-fallback">备用上游 DNS（经由隧道转发）</label>
             <input type="text" id="cfg-dns-fallback" placeholder="1.1.1.1:53, 8.8.8.8:53" />
           </div>
 
@@ -234,13 +286,14 @@
         <div class="card">
           <div class="card-header">
             <h2>接口规则（留空全自动）</h2>
+            <button type="button" id="btn-toggle-ifaces" class="btn btn-small btn-tonal">显示全部</button>
           </div>
-          <div class="field-hint" style="margin-bottom: 8px;">点击下方当前检测到的网卡，可快速填入/移除“自定义上游 VPN”：</div>
+          <div class="field-hint" style="margin-bottom: 8px;">点击下方当前活跃网卡，可快速填入/移除“自定义上游隧道”：</div>
           <div id="iface-chips" class="tag-wrap"></div>
 
           <div class="field">
-            <label for="cfg-upstreams">自定义上游 VPN 接口（支持通配符 tun*, wg*）</label>
-            <input type="text" id="cfg-upstreams" placeholder="留空自动识别 Android VPN 与隧道网卡" />
+            <label for="cfg-upstreams">自定义上游隧道接口（支持通配符 tun*, wg*）</label>
+            <input type="text" id="cfg-upstreams" placeholder="留空自动识别 Android 隧道网卡" />
           </div>
 
           <div class="field">

@@ -8,9 +8,9 @@ VERSION="${VERSION:-$(grep '^version=' module/module.prop | cut -d= -f2)}"
 VERSION_CODE="${VERSION_CODE:-$(grep '^versionCode=' module/module.prop | cut -d= -f2)}"
 DIST_DIR="$ROOT_DIR/dist"
 STAGE_DIR="$DIST_DIR/stage"
-ZIP_NAME="vpnhotspot-ksu-${VERSION}.zip"
+ZIP_NAME="tunhotspot-ksu-${VERSION}.zip"
 
-echo "==> Building VPN Hotspot (Rust) KSU module ${VERSION} (versionCode=${VERSION_CODE})"
+echo "==> Building TunHotspot (Rust) KSU module ${VERSION} (versionCode=${VERSION_CODE})"
 
 rm -rf "$STAGE_DIR" "$DIST_DIR/$ZIP_NAME"
 mkdir -p "$STAGE_DIR/bin"

@@ -2,47 +2,57 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time;
 
-use crate::android::resolve_binary;
+use crate::android::{resolve_binary, BYPASS_MARK};
 
 pub const CHAIN_V4_FORWARD: &str = "vpnhs_fwd";
 pub const CHAIN_V4_DNS_IN: &str = "vpnhs_dns_in";
 pub const CHAIN_V4_NAT: &str = "vpnhs_nat";
 pub const CHAIN_V4_DNS_NAT: &str = "vpnhs_dns_nat";
 pub const CHAIN_V4_MANGLE: &str = "vpnhs_mangle";
+pub const CHAIN_V4_PRE: &str = "vpnhs_pre";
+pub const CHAIN_V4_TTL: &str = "vpnhs_ttl";
 
 pub const CHAIN_V6_FILTER: &str = "vpnhs_v6_flt";
 pub const CHAIN_V6_NAT: &str = "vpnhs_v6_nat";
+pub const CHAIN_V6_TTL: &str = "vpnhs_v6_ttl";
 
-#[derive(Clone, Debug)]
+const REVERIFY_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownstreamSpec {
     pub interface: String,
     pub ipv4: String,
     pub subnet: String,
     pub dns_udp: u16,
     pub dns_tcp: u16,
+    pub dns_direct_udp: u16,
+    pub dns_direct_tcp: u16,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamSpec {
     pub interface: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesiredState {
     pub downstreams: Vec<DownstreamSpec>,
     pub upstreams_v4: Vec<UpstreamSpec>,
     pub upstreams_v6: Vec<UpstreamSpec>,
     pub blocked_macs: Vec<String>,
+    pub bypass_macs: Vec<String>,
+    pub bypass_upstream: Option<UpstreamSpec>,
     pub leak_protection: bool,
     pub dns_enabled: bool,
     pub dns_hijack_all: bool,
     pub clamp_mss: bool,
+    pub ttl_fix: u8,
     pub ipv6_mode: String,
 }
 
@@ -60,6 +70,12 @@ pub struct FirewallManager {
     ndc_bin: String,
     nat66_probed: Option<bool>,
     ipfwd_enabled: HashSet<String>,
+    last_state: Option<DesiredState>,
+    last_result: Option<ApplyResult>,
+    last_applied_at: Option<Instant>,
+    pre_dirty: bool,
+    ttl_v4_dirty: bool,
+    ttl_v6_dirty: bool,
 }
 
 impl FirewallManager {
@@ -72,7 +88,20 @@ impl FirewallManager {
             ndc_bin: resolve_binary("/system/bin/ndc", "ndc"),
             nat66_probed: None,
             ipfwd_enabled: HashSet::new(),
+            last_state: None,
+            last_result: None,
+            last_applied_at: None,
+            // Start dirty so the first apply cleans any leftover chains from a prior crash.
+            pre_dirty: true,
+            ttl_v4_dirty: true,
+            ttl_v6_dirty: true,
         }
+    }
+
+    pub fn invalidate_cache(&mut self) {
+        self.last_state = None;
+        self.last_result = None;
+        self.last_applied_at = None;
     }
 
     pub async fn supports_ipv6_nat(&mut self) -> bool {
@@ -87,7 +116,11 @@ impl FirewallManager {
         ok
     }
 
-    pub async fn apply(&mut self, state: &DesiredState) -> Result<ApplyResult, String> {
+    pub async fn apply(
+        &mut self,
+        state: &DesiredState,
+        force: bool,
+    ) -> Result<ApplyResult, String> {
         let mut res = ApplyResult {
             effective_ipv6_mode: state.ipv6_mode.clone(),
             warnings: Vec::new(),
@@ -95,6 +128,17 @@ impl FirewallManager {
         if state.downstreams.is_empty() {
             self.clean().await?;
             return Ok(res);
+        }
+
+        if !force
+            && self.last_state.as_ref() == Some(state)
+            && self
+                .last_applied_at
+                .is_some_and(|t| t.elapsed() < REVERIFY_INTERVAL)
+        {
+            if let Some(cached) = self.last_result.as_ref() {
+                return Ok(cached.clone());
+            }
         }
 
         let mut errs = Vec::new();
@@ -141,8 +185,36 @@ impl FirewallManager {
             }
         }
 
-        // 3. Best-effort TCPMSS clamp (mangle FORWARD)
-        if state.clamp_mss && !state.upstreams_v4.is_empty() {
+        // 3a. Per-client bypass fwmark (mangle PREROUTING)
+        let bypass_active = has_active_bypass(state);
+        if bypass_active {
+            let pre_script = build_ipv4_pre_restore(state);
+            if let Err(e) = self.run_restore(&self.ipt_restore_bin, &pre_script).await {
+                res.warnings
+                    .push(format!("设备直连标记规则应用失败 (mangle PREROUTING): {e}"));
+            } else if let Err(e) = self
+                .ensure_top_jump(&self.ipt_bin, "mangle", "PREROUTING", CHAIN_V4_PRE)
+                .await
+            {
+                res.warnings.push(format!("设备直连标记跳转失败: {e}"));
+            } else {
+                self.pre_dirty = true;
+            }
+        } else if self.pre_dirty || force {
+            self.delete_jump_repeated(&self.ipt_bin, "mangle", "PREROUTING", CHAIN_V4_PRE)
+                .await;
+            let _ = self
+                .run_restore(
+                    &self.ipt_restore_bin,
+                    &format!("*mangle\n:{CHAIN_V4_PRE} - [0:0]\n-X {CHAIN_V4_PRE}\nCOMMIT\n"),
+                )
+                .await;
+            self.pre_dirty = false;
+        }
+
+        // 3b. Best-effort TCPMSS clamp (mangle FORWARD)
+        let effective_v4_ups = all_v4_upstreams(state);
+        if state.clamp_mss && !effective_v4_ups.is_empty() {
             let mangle = build_ipv4_mangle_restore(state);
             if let Err(e) = self.run_restore(&self.ipt_restore_bin, &mangle).await {
                 res.warnings.push(format!("TCPMSS clamp skipped: {e}"));
@@ -161,6 +233,33 @@ impl FirewallManager {
                     &format!("*mangle\n:{CHAIN_V4_MANGLE} - [0:0]\n-X {CHAIN_V4_MANGLE}\nCOMMIT\n"),
                 )
                 .await;
+        }
+
+        // 3c. Optional outgoing TTL fix (mangle POSTROUTING)
+        if state.ttl_fix > 0 && !effective_v4_ups.is_empty() {
+            let ttl_script = build_ipv4_ttl_restore(state);
+            if let Err(e) = self.run_restore(&self.ipt_restore_bin, &ttl_script).await {
+                res.warnings.push(format!(
+                    "TTL 修改需要内核 xt_TTL 支持，当前内核不支持已跳过 ({e})"
+                ));
+            } else if let Err(e) = self
+                .ensure_top_jump(&self.ipt_bin, "mangle", "POSTROUTING", CHAIN_V4_TTL)
+                .await
+            {
+                res.warnings.push(format!("TTL 跳转规则应用失败: {e}"));
+            } else {
+                self.ttl_v4_dirty = true;
+            }
+        } else if self.ttl_v4_dirty || force {
+            self.delete_jump_repeated(&self.ipt_bin, "mangle", "POSTROUTING", CHAIN_V4_TTL)
+                .await;
+            let _ = self
+                .run_restore(
+                    &self.ipt_restore_bin,
+                    &format!("*mangle\n:{CHAIN_V4_TTL} - [0:0]\n-X {CHAIN_V4_TTL}\nCOMMIT\n"),
+                )
+                .await;
+            self.ttl_v4_dirty = false;
         }
 
         // 4. IPv6 policy
@@ -190,6 +289,7 @@ impl FirewallManager {
                         )
                         .await;
                 }
+                self.clean_ipv6_ttl(force).await;
                 let script = build_ipv6_block_restore(state);
                 if let Err(e) = self.run_restore(&self.ip6_restore_bin, &script).await {
                     res.warnings.push(format!("ip6tables block failed: {e}"));
@@ -226,6 +326,19 @@ impl FirewallManager {
                         res.warnings.push(e);
                     }
                 }
+                if state.ttl_fix > 0 && !state.upstreams_v6.is_empty() {
+                    let hl_script = build_ipv6_ttl_restore(state);
+                    if self.run_restore(&self.ip6_restore_bin, &hl_script).await.is_ok()
+                        && self
+                            .ensure_top_jump(&self.ip6_bin, "mangle", "FORWARD", CHAIN_V6_TTL)
+                            .await
+                            .is_ok()
+                    {
+                        self.ttl_v6_dirty = true;
+                    }
+                } else {
+                    self.clean_ipv6_ttl(force).await;
+                }
             }
             _ => {
                 self.clean_ipv6().await;
@@ -233,13 +346,18 @@ impl FirewallManager {
         }
 
         if errs.is_empty() {
+            self.last_state = Some(state.clone());
+            self.last_result = Some(res.clone());
+            self.last_applied_at = Some(Instant::now());
             Ok(res)
         } else {
+            self.invalidate_cache();
             Err(errs.join("; "))
         }
     }
 
     pub async fn clean(&mut self) -> Result<(), String> {
+        self.invalidate_cache();
         let to_disable: Vec<String> = self.ipfwd_enabled.drain().collect();
         for iface in to_disable {
             let token = format!("vpnhotspot_{iface}");
@@ -257,6 +375,10 @@ impl FirewallManager {
         self.delete_jump_repeated(&self.ipt_bin, "nat", "PREROUTING", CHAIN_V4_DNS_NAT)
             .await;
         self.delete_jump_repeated(&self.ipt_bin, "mangle", "FORWARD", CHAIN_V4_MANGLE)
+            .await;
+        self.delete_jump_repeated(&self.ipt_bin, "mangle", "PREROUTING", CHAIN_V4_PRE)
+            .await;
+        self.delete_jump_repeated(&self.ipt_bin, "mangle", "POSTROUTING", CHAIN_V4_TTL)
             .await;
 
         let v4_clean = format!(
@@ -277,18 +399,40 @@ impl FirewallManager {
         if let Err(e) = self.run_restore(&self.ipt_restore_bin, &v4_clean).await {
             err = Some(format!("clean ipv4 chains: {e}"));
         }
-        let _ = self
-            .run_restore(
-                &self.ipt_restore_bin,
-                &format!("*mangle\n:{CHAIN_V4_MANGLE} - [0:0]\n-X {CHAIN_V4_MANGLE}\nCOMMIT\n"),
-            )
-            .await;
+        let mangle_clean = format!(
+            "*mangle\n\
+             :{CHAIN_V4_MANGLE} - [0:0]\n\
+             :{CHAIN_V4_PRE} - [0:0]\n\
+             :{CHAIN_V4_TTL} - [0:0]\n\
+             -X {CHAIN_V4_MANGLE}\n\
+             -X {CHAIN_V4_PRE}\n\
+             -X {CHAIN_V4_TTL}\n\
+             COMMIT\n"
+        );
+        let _ = self.run_restore(&self.ipt_restore_bin, &mangle_clean).await;
+        self.pre_dirty = false;
+        self.ttl_v4_dirty = false;
 
         self.clean_ipv6().await;
         match err {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    async fn clean_ipv6_ttl(&mut self, force: bool) {
+        if !self.ttl_v6_dirty && !force {
+            return;
+        }
+        self.delete_jump_repeated(&self.ip6_bin, "mangle", "FORWARD", CHAIN_V6_TTL)
+            .await;
+        let _ = self
+            .run_restore(
+                &self.ip6_restore_bin,
+                &format!("*mangle\n:{CHAIN_V6_TTL} - [0:0]\n-X {CHAIN_V6_TTL}\nCOMMIT\n"),
+            )
+            .await;
+        self.ttl_v6_dirty = false;
     }
 
     async fn clean_ipv6(&mut self) {
@@ -312,6 +456,7 @@ impl FirewallManager {
                 )
                 .await;
         }
+        self.clean_ipv6_ttl(true).await;
     }
 
     async fn sync_ip_forward(&mut self, downstreams: &[DownstreamSpec], warnings: &mut Vec<String>) {
@@ -459,6 +604,18 @@ impl FirewallManager {
 
 pub fn build_ipv4_restore(state: &DesiredState) -> String {
     let mut b = String::with_capacity(1024);
+    let bypass_macs = effective_bypass_macs(state);
+    let bypass_iface = state
+        .bypass_upstream
+        .as_ref()
+        .map(|u| u.interface.as_str())
+        .filter(|i| safe_token(i) && !bypass_macs.is_empty());
+    let bypass_in_upstreams = bypass_iface.is_some_and(|fb| {
+        state
+            .upstreams_v4
+            .iter()
+            .any(|u| u.interface.as_str() == fb)
+    });
 
     // *filter
     let _ = writeln!(b, "*filter");
@@ -472,6 +629,22 @@ pub fn build_ipv4_restore(state: &DesiredState) -> String {
                 let _ = writeln!(
                     b,
                     "-A {CHAIN_V4_FORWARD} -i {} -m mac --mac-source {mac} -j REJECT --reject-with icmp-admin-prohibited",
+                    d.interface
+                );
+            }
+        }
+        if let Some(fb) = bypass_iface {
+            for mac in &bypass_macs {
+                let _ = writeln!(
+                    b,
+                    "-A {CHAIN_V4_FORWARD} -i {} -o {fb} -m mac --mac-source {mac} -j ACCEPT",
+                    d.interface
+                );
+            }
+            if !bypass_in_upstreams {
+                let _ = writeln!(
+                    b,
+                    "-A {CHAIN_V4_FORWARD} -i {fb} -o {} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
                     d.interface
                 );
             }
@@ -506,31 +679,36 @@ pub fn build_ipv4_restore(state: &DesiredState) -> String {
             if !safe_token(&d.interface) || !safe_token(&d.ipv4) {
                 continue;
             }
-            if d.dns_udp > 0 {
-                let _ = writeln!(
-                    b,
-                    "-A {CHAIN_V4_DNS_IN} -i {} -d {} -p udp --dport {} -m conntrack --ctorigdstport 53 -j ACCEPT",
-                    d.interface, d.ipv4, d.dns_udp
-                );
-                let _ = writeln!(
-                    b,
-                    "-A {CHAIN_V4_DNS_IN} -p udp --dport {} -j REJECT --reject-with icmp-port-unreachable",
-                    d.dns_udp
-                );
+            let mut any_port = false;
+            for udp_port in [d.dns_udp, d.dns_direct_udp] {
+                if udp_port > 0 {
+                    any_port = true;
+                    let _ = writeln!(
+                        b,
+                        "-A {CHAIN_V4_DNS_IN} -i {} -d {} -p udp --dport {udp_port} -m conntrack --ctorigdstport 53 -j ACCEPT",
+                        d.interface, d.ipv4
+                    );
+                    let _ = writeln!(
+                        b,
+                        "-A {CHAIN_V4_DNS_IN} -p udp --dport {udp_port} -j REJECT --reject-with icmp-port-unreachable"
+                    );
+                }
             }
-            if d.dns_tcp > 0 {
-                let _ = writeln!(
-                    b,
-                    "-A {CHAIN_V4_DNS_IN} -i {} -d {} -p tcp --dport {} -m conntrack --ctorigdstport 53 -j ACCEPT",
-                    d.interface, d.ipv4, d.dns_tcp
-                );
-                let _ = writeln!(
-                    b,
-                    "-A {CHAIN_V4_DNS_IN} -p tcp --dport {} -j REJECT --reject-with tcp-reset",
-                    d.dns_tcp
-                );
+            for tcp_port in [d.dns_tcp, d.dns_direct_tcp] {
+                if tcp_port > 0 {
+                    any_port = true;
+                    let _ = writeln!(
+                        b,
+                        "-A {CHAIN_V4_DNS_IN} -i {} -d {} -p tcp --dport {tcp_port} -m conntrack --ctorigdstport 53 -j ACCEPT",
+                        d.interface, d.ipv4
+                    );
+                    let _ = writeln!(
+                        b,
+                        "-A {CHAIN_V4_DNS_IN} -p tcp --dport {tcp_port} -j REJECT --reject-with tcp-reset"
+                    );
+                }
             }
-            if d.dns_udp > 0 || d.dns_tcp > 0 {
+            if any_port {
                 let _ = writeln!(
                     b,
                     "-A {CHAIN_V4_DNS_IN} -i {} -d {} -p udp --dport 53 -j REJECT --reject-with icmp-port-unreachable",
@@ -549,18 +727,16 @@ pub fn build_ipv4_restore(state: &DesiredState) -> String {
     // *nat
     let _ = writeln!(b, "*nat");
     let _ = writeln!(b, ":{CHAIN_V4_NAT} - [0:0]");
+    let v4_ups = all_v4_upstreams(state);
     for d in &state.downstreams {
         if !safe_token(&d.subnet) {
             continue;
         }
-        for u in &state.upstreams_v4 {
-            if !safe_token(&u.interface) {
-                continue;
-            }
+        for u in &v4_ups {
             let _ = writeln!(
                 b,
-                "-A {CHAIN_V4_NAT} -s {} -o {} -j MASQUERADE",
-                d.subnet, u.interface
+                "-A {CHAIN_V4_NAT} -s {} -o {u} -j MASQUERADE",
+                d.subnet
             );
         }
     }
@@ -570,7 +746,10 @@ pub fn build_ipv4_restore(state: &DesiredState) -> String {
         for d in &state.downstreams {
             if !safe_token(&d.interface)
                 || !safe_token(&d.ipv4)
-                || (d.dns_udp == 0 && d.dns_tcp == 0)
+                || (d.dns_udp == 0
+                    && d.dns_tcp == 0
+                    && d.dns_direct_udp == 0
+                    && d.dns_direct_tcp == 0)
             {
                 continue;
             }
@@ -593,6 +772,36 @@ pub fn build_ipv4_restore(state: &DesiredState) -> String {
             } else {
                 format!("-d {} ", d.ipv4)
             };
+            if bypass_iface.is_some() {
+                for mac in &bypass_macs {
+                    if d.dns_direct_udp > 0 {
+                        let _ = writeln!(
+                            b,
+                            "-A {CHAIN_V4_DNS_NAT} -i {} -m mac --mac-source {mac} {dst_filter}-p udp --dport 53 -j DNAT --to-destination {}:{}",
+                            d.interface, d.ipv4, d.dns_direct_udp
+                        );
+                    } else {
+                        let _ = writeln!(
+                            b,
+                            "-A {CHAIN_V4_DNS_NAT} -i {} -m mac --mac-source {mac} -p udp --dport 53 -j RETURN",
+                            d.interface
+                        );
+                    }
+                    if d.dns_direct_tcp > 0 {
+                        let _ = writeln!(
+                            b,
+                            "-A {CHAIN_V4_DNS_NAT} -i {} -m mac --mac-source {mac} {dst_filter}-p tcp --dport 53 -j DNAT --to-destination {}:{}",
+                            d.interface, d.ipv4, d.dns_direct_tcp
+                        );
+                    } else {
+                        let _ = writeln!(
+                            b,
+                            "-A {CHAIN_V4_DNS_NAT} -i {} -m mac --mac-source {mac} -p tcp --dport 53 -j RETURN",
+                            d.interface
+                        );
+                    }
+                }
+            }
             if d.dns_udp > 0 {
                 let _ = writeln!(
                     b,
@@ -614,28 +823,95 @@ pub fn build_ipv4_restore(state: &DesiredState) -> String {
     b
 }
 
+pub fn build_ipv4_pre_restore(state: &DesiredState) -> String {
+    let mut b = String::new();
+    let bypass_macs = effective_bypass_macs(state);
+    let _ = writeln!(b, "*mangle");
+    let _ = writeln!(b, ":{CHAIN_V4_PRE} - [0:0]");
+    for d in &state.downstreams {
+        if !safe_token(&d.interface) {
+            continue;
+        }
+        for mac in &bypass_macs {
+            let _ = writeln!(
+                b,
+                "-A {CHAIN_V4_PRE} -i {} -m mac --mac-source {mac} -j MARK --set-xmark 0x{:x}/0x{:x}",
+                d.interface, BYPASS_MARK, BYPASS_MARK
+            );
+        }
+    }
+    let _ = writeln!(b, "COMMIT");
+    b
+}
+
 pub fn build_ipv4_mangle_restore(state: &DesiredState) -> String {
     let mut b = String::new();
+    let v4_ups = all_v4_upstreams(state);
     let _ = writeln!(b, "*mangle");
     let _ = writeln!(b, ":{CHAIN_V4_MANGLE} - [0:0]");
     for d in &state.downstreams {
         if !safe_token(&d.interface) {
             continue;
         }
-        for u in &state.upstreams_v4 {
-            if !safe_token(&u.interface) {
+        for u in &v4_ups {
+            let _ = writeln!(
+                b,
+                "-A {CHAIN_V4_MANGLE} -i {} -o {u} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+                d.interface
+            );
+            let _ = writeln!(
+                b,
+                "-A {CHAIN_V4_MANGLE} -i {u} -o {} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+                d.interface
+            );
+        }
+    }
+    let _ = writeln!(b, "COMMIT");
+    b
+}
+
+pub fn build_ipv4_ttl_restore(state: &DesiredState) -> String {
+    let mut b = String::new();
+    let v4_ups = all_v4_upstreams(state);
+    let _ = writeln!(b, "*mangle");
+    let _ = writeln!(b, ":{CHAIN_V4_TTL} - [0:0]");
+    if state.ttl_fix > 0 {
+        for d in &state.downstreams {
+            if !safe_token(&d.subnet) {
                 continue;
             }
-            let _ = writeln!(
-                b,
-                "-A {CHAIN_V4_MANGLE} -i {} -o {} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
-                d.interface, u.interface
-            );
-            let _ = writeln!(
-                b,
-                "-A {CHAIN_V4_MANGLE} -i {} -o {} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
-                u.interface, d.interface
-            );
+            for u in &v4_ups {
+                let _ = writeln!(
+                    b,
+                    "-A {CHAIN_V4_TTL} -s {} -o {u} -j TTL --ttl-set {}",
+                    d.subnet, state.ttl_fix
+                );
+            }
+        }
+    }
+    let _ = writeln!(b, "COMMIT");
+    b
+}
+
+pub fn build_ipv6_ttl_restore(state: &DesiredState) -> String {
+    let mut b = String::new();
+    let _ = writeln!(b, "*mangle");
+    let _ = writeln!(b, ":{CHAIN_V6_TTL} - [0:0]");
+    if state.ttl_fix > 0 {
+        for d in &state.downstreams {
+            if !safe_token(&d.interface) {
+                continue;
+            }
+            for u in &state.upstreams_v6 {
+                if !safe_token(&u.interface) {
+                    continue;
+                }
+                let _ = writeln!(
+                    b,
+                    "-A {CHAIN_V6_TTL} -i {} -o {} -j HL --hl-set {}",
+                    d.interface, u.interface, state.ttl_fix
+                );
+            }
         }
     }
     let _ = writeln!(b, "COMMIT");
@@ -711,12 +987,45 @@ pub fn build_ipv6_nat66_restore(state: &DesiredState) -> String {
     b
 }
 
+fn effective_bypass_macs(state: &DesiredState) -> Vec<&str> {
+    state
+        .bypass_macs
+        .iter()
+        .map(String::as_str)
+        .filter(|m| safe_token(m) && !state.blocked_macs.iter().any(|b| b.eq_ignore_ascii_case(m)))
+        .collect()
+}
+
+fn has_active_bypass(state: &DesiredState) -> bool {
+    state
+        .bypass_upstream
+        .as_ref()
+        .is_some_and(|u| safe_token(&u.interface))
+        && !effective_bypass_macs(state).is_empty()
+}
+
+fn all_v4_upstreams(state: &DesiredState) -> Vec<&str> {
+    let mut ups: Vec<&str> = state
+        .upstreams_v4
+        .iter()
+        .map(|u| u.interface.as_str())
+        .filter(|i| safe_token(i))
+        .collect();
+    if has_active_bypass(state) {
+        if let Some(fb) = state.bypass_upstream.as_ref() {
+            if !ups.contains(&fb.interface.as_str()) {
+                ups.push(fb.interface.as_str());
+            }
+        }
+    }
+    ups
+}
+
 fn has_active_dns(state: &DesiredState) -> bool {
     state.dns_enabled
-        && state
-            .downstreams
-            .iter()
-            .any(|d| d.dns_udp > 0 || d.dns_tcp > 0)
+        && state.downstreams.iter().any(|d| {
+            d.dns_udp > 0 || d.dns_tcp > 0 || d.dns_direct_udp > 0 || d.dns_direct_tcp > 0
+        })
 }
 
 fn safe_token(s: &str) -> bool {
@@ -727,27 +1036,36 @@ fn safe_token(s: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn ipv4_restore_rule_ordering_and_hijack() {
-        let mut state = DesiredState {
+    fn sample_state() -> DesiredState {
+        DesiredState {
             downstreams: vec![DownstreamSpec {
                 interface: "wlan2".into(),
                 ipv4: "10.145.54.226".into(),
                 subnet: "10.145.54.0/24".into(),
                 dns_udp: 54787,
                 dns_tcp: 33233,
+                dns_direct_udp: 0,
+                dns_direct_tcp: 0,
             }],
             upstreams_v4: vec![UpstreamSpec {
                 interface: "tun0".into(),
             }],
             upstreams_v6: vec![],
             blocked_macs: vec!["aa:bb:cc:dd:ee:ff".into()],
+            bypass_macs: vec![],
+            bypass_upstream: None,
             leak_protection: true,
             dns_enabled: true,
             dns_hijack_all: false,
             clamp_mss: true,
+            ttl_fix: 0,
             ipv6_mode: "block".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn ipv4_restore_rule_ordering_and_hijack() {
+        let mut state = sample_state();
 
         let script = build_ipv4_restore(&state);
         assert!(script.contains(
@@ -770,6 +1088,64 @@ mod tests {
     }
 
     #[test]
+    fn bypass_rules_respect_block_precedence_and_direct_dns() {
+        let mut state = sample_state();
+        state.downstreams[0].dns_direct_udp = 41111;
+        state.downstreams[0].dns_direct_tcp = 42222;
+        state.bypass_macs = vec![
+            "aa:bb:cc:dd:ee:ff".into(), // also blocked -> blocked must win
+            "11:22:33:44:55:66".into(),
+        ];
+        state.bypass_upstream = Some(UpstreamSpec {
+            interface: "wlan0".into(),
+        });
+
+        let v4 = build_ipv4_restore(&state);
+        // Bypass client allowed out via wlan0, return path accepted, MASQUERADE added for wlan0
+        assert!(v4.contains(
+            "-A vpnhs_fwd -i wlan2 -o wlan0 -m mac --mac-source 11:22:33:44:55:66 -j ACCEPT"
+        ));
+        assert!(v4.contains(
+            "-A vpnhs_fwd -i wlan0 -o wlan2 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+        ));
+        assert!(v4.contains("-A vpnhs_nat -s 10.145.54.0/24 -o wlan0 -j MASQUERADE"));
+        // Blocked MAC is NOT emitted as a bypass rule
+        assert!(!v4.contains(
+            "-A vpnhs_fwd -i wlan2 -o wlan0 -m mac --mac-source aa:bb:cc:dd:ee:ff -j ACCEPT"
+        ));
+        // Direct DNS NAT precedes general tunnel DNS NAT, and direct ports are guarded in INPUT
+        let idx_dir = v4
+            .find("-A vpnhs_dns_nat -i wlan2 -m mac --mac-source 11:22:33:44:55:66 -d 10.145.54.226 -p udp --dport 53 -j DNAT --to-destination 10.145.54.226:41111")
+            .expect("direct dns dnat");
+        let idx_tun = v4
+            .find("-A vpnhs_dns_nat -i wlan2 -d 10.145.54.226 -p udp --dport 53 -j DNAT --to-destination 10.145.54.226:54787")
+            .expect("tunnel dns dnat");
+        assert!(idx_dir < idx_tun);
+        assert!(v4.contains(
+            "-A vpnhs_dns_in -i wlan2 -d 10.145.54.226 -p udp --dport 41111 -m conntrack --ctorigdstport 53 -j ACCEPT"
+        ));
+
+        let pre = build_ipv4_pre_restore(&state);
+        assert!(pre.contains(
+            "-A vpnhs_pre -i wlan2 -m mac --mac-source 11:22:33:44:55:66 -j MARK --set-xmark 0x4000000/0x4000000"
+        ));
+        assert!(!pre.contains("aa:bb:cc:dd:ee:ff"));
+    }
+
+    #[test]
+    fn ttl_and_hl_restore_scripts() {
+        let mut state = sample_state();
+        state.ttl_fix = 64;
+        state.upstreams_v6 = vec![UpstreamSpec {
+            interface: "tun0".into(),
+        }];
+        let v4_ttl = build_ipv4_ttl_restore(&state);
+        assert!(v4_ttl.contains("-A vpnhs_ttl -s 10.145.54.0/24 -o tun0 -j TTL --ttl-set 64"));
+        let v6_ttl = build_ipv6_ttl_restore(&state);
+        assert!(v6_ttl.contains("-A vpnhs_v6_ttl -i wlan2 -o tun0 -j HL --hl-set 64"));
+    }
+
+    #[test]
     fn ipv6_block_and_nat66_scripts() {
         let state = DesiredState {
             downstreams: vec![DownstreamSpec {
@@ -778,16 +1154,21 @@ mod tests {
                 subnet: "10.145.54.0/24".into(),
                 dns_udp: 0,
                 dns_tcp: 0,
+                dns_direct_udp: 0,
+                dns_direct_tcp: 0,
             }],
             upstreams_v4: vec![],
             upstreams_v6: vec![UpstreamSpec {
                 interface: "tun0".into(),
             }],
             blocked_macs: vec![],
+            bypass_macs: vec![],
+            bypass_upstream: None,
             leak_protection: true,
             dns_enabled: false,
             dns_hijack_all: false,
             clamp_mss: false,
+            ttl_fix: 0,
             ipv6_mode: "nat66".into(),
         };
 

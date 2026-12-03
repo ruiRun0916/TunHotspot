@@ -1,9 +1,9 @@
 [package]
 name = "vpnhotspotd"
-version = "2.0.2"
+version = "2.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Persistent zero-GC Rust KernelSU daemon for sharing VPN over Android hotspot"
+description = "TunHotspot: persistent zero-GC Rust KernelSU daemon for sharing TUN/proxy connections over Android hotspot"
 
 [[bin]]
 name = "vpnhotspotd"

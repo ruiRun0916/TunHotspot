@@ -196,14 +196,42 @@ pub struct DesiredRule {
     pub iif_name: String,
     pub table: u32,
     pub action: PolicyAction,
+    /// Optional fwmark match (0 with fwmask 0 = no mark match).
+    pub fwmark: u32,
+    pub fwmask: u32,
 }
 
 impl DesiredRule {
+    pub fn new(family: Family, priority: u32, iif_name: &str, table: u32, action: PolicyAction) -> Self {
+        Self {
+            family,
+            priority,
+            iif_name: iif_name.to_string(),
+            table,
+            action,
+            fwmark: 0,
+            fwmask: 0,
+        }
+    }
+
+    pub fn with_mark(mut self, mark: u32, mask: u32) -> Self {
+        self.fwmark = mark;
+        self.fwmask = mask;
+        self
+    }
+
     fn matches(&self, r: &RuleInfo) -> bool {
         if r.family != self.family || r.priority != self.priority || r.iif_name != self.iif_name {
             return false;
         }
-        if !r.oif_name.is_empty() || r.mark != 0 || r.has_mask || r.has_uid_range || r.invert {
+        if !r.oif_name.is_empty() || r.has_uid_range || r.invert {
+            return false;
+        }
+        if self.fwmask == 0 {
+            if r.mark != 0 || r.has_mask {
+                return false;
+            }
+        } else if r.mark != self.fwmark || !r.has_mask || r.mask != self.fwmask {
             return false;
         }
         if r.action != self.action {
@@ -234,6 +262,10 @@ impl DesiredRule {
         if !self.iif_name.is_empty() {
             msg.attributes
                 .push(RuleAttribute::Iifname(self.iif_name.clone()));
+        }
+        if self.fwmask != 0 {
+            msg.attributes.push(RuleAttribute::FwMark(self.fwmark));
+            msg.attributes.push(RuleAttribute::FwMask(self.fwmask));
         }
         if self.action == PolicyAction::ToTable {
             msg.attributes.push(RuleAttribute::Table(self.table));
@@ -761,15 +793,25 @@ fn is_afnosupport(err: &rtnetlink::Error) -> bool {
 // =========================================================================
 
 pub fn is_vpn_iface_name(name: &str) -> bool {
+    // Kernel IPIP placeholder `tunl0` is not a VPN.
+    if name.starts_with("tunl") {
+        return false;
+    }
     let prefixes = [
         "tun",
+        "tap",
         "wg",
+        "awg",
         "ppp",
         "ipsec",
         "xfrm",
         "tailscale",
         "utun",
         "zt",
+        "warp",
+        "proton",
+        "mullvad",
+        "nordlynx",
     ];
     prefixes.iter().any(|p| name.starts_with(p))
 }
@@ -796,6 +838,11 @@ pub fn is_ignored_iface_name(name: &str) -> bool {
         "ip6tnl",
         "gre",
         "erspan",
+        "ip6erspan",
+        "ip_vti",
+        "ip6_vti",
+        "ip6gre",
+        "tunl",
         "v4-",
         "r_rmnet",
         "rmnet_ipa",
@@ -1625,5 +1672,50 @@ mod tests {
         assert_eq!(topo.upstreams[0].table, 51820);
         assert_eq!(topo.downstreams.len(), 1);
         assert_eq!(topo.downstreams[0].interface, "ap0");
+    }
+
+    #[test]
+    fn marked_rule_matching_and_iface_prefixes() {
+        let plain = DesiredRule::new(Family::V4, 20700, "wlan2", 1083, PolicyAction::ToTable);
+        let marked = DesiredRule::new(Family::V4, 20650, "wlan2", 1024, PolicyAction::ToTable)
+            .with_mark(android::BYPASS_MARK, android::BYPASS_MARK);
+
+        let r_marked = RuleInfo {
+            family: Family::V4,
+            priority: 20650,
+            table: 1024,
+            action: PolicyAction::ToTable,
+            mark: android::BYPASS_MARK,
+            mask: android::BYPASS_MARK,
+            has_mask: true,
+            iif_name: "wlan2".into(),
+            oif_name: String::new(),
+            uid_start: 0,
+            uid_end: 0,
+            has_uid_range: false,
+            invert: false,
+        };
+        let r_unmarked = RuleInfo {
+            priority: 20700,
+            table: 1083,
+            mark: 0,
+            mask: 0,
+            has_mask: false,
+            ..r_marked.clone()
+        };
+        assert!(marked.matches(&r_marked));
+        assert!(!marked.matches(&r_unmarked));
+        assert!(plain.matches(&r_unmarked));
+        assert!(!plain.matches(&r_marked));
+
+        assert!(is_vpn_iface_name("tun0"));
+        assert!(is_vpn_iface_name("awg0"));
+        assert!(is_vpn_iface_name("warp0"));
+        assert!(is_vpn_iface_name("mullvad0"));
+        assert!(is_vpn_iface_name("nordlynx"));
+        assert!(!is_vpn_iface_name("tunl0"));
+        assert!(is_ignored_iface_name("tunl0"));
+        assert!(is_ignored_iface_name("ip_vti0"));
+        assert!(is_ignored_iface_name("ip6gre0"));
     }
 }

@@ -485,6 +485,11 @@ html, body {
   color: var(--red);
 }
 
+.btn-amber-tonal {
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+
 .btn-small {
   padding: 5px 11px;
   font-size: 12px;
@@ -494,6 +499,7 @@ html, body {
 .inline-actions {
   display: flex;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 /* Lists */

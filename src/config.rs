@@ -12,6 +12,10 @@ pub const IPV6_MODE_BLOCK: &str = "block";
 pub const IPV6_MODE_NAT66: &str = "nat66";
 pub const IPV6_MODE_SYSTEM: &str = "system";
 
+pub const DEFAULT_FAKE_IP_TTL: u32 = 10;
+pub const DEFAULT_VPN_GRACE_SECONDS: u64 = 3;
+pub const MAX_VPN_GRACE_SECONDS: u64 = 30;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DnsConfig {
@@ -20,6 +24,9 @@ pub struct DnsConfig {
     pub upstream_servers: Vec<String>,
     pub fallback_servers: Vec<String>,
     pub timeout_ms: u64,
+    /// Clamp TTL of Fake-IP answers (198.18.0.0/15, fc00::/18) returned to hotspot
+    /// clients, so they re-resolve quickly after the proxy app restarts. 0 = off.
+    pub fake_ip_ttl: u32,
 }
 
 impl Default for DnsConfig {
@@ -30,6 +37,7 @@ impl Default for DnsConfig {
             upstream_servers: Vec::new(),
             fallback_servers: vec!["1.1.1.1:53".to_string(), "8.8.8.8:53".to_string()],
             timeout_ms: 3000,
+            fake_ip_ttl: DEFAULT_FAKE_IP_TTL,
         }
     }
 }
@@ -47,6 +55,17 @@ pub struct Config {
     pub downstream_include: Vec<String>,
     pub downstream_exclude: Vec<String>,
     pub blocked_macs: Vec<String>,
+    /// Hotspot clients (MAC) that bypass the tunnel and go straight out via the fallback WAN.
+    pub bypass_macs: Vec<String>,
+    /// After the VPN disappears, keep hotspot traffic blocked for this many seconds before
+    /// falling back to the plain network (avoids leaks/stuck flows on quick reconnects). 0 = off.
+    pub vpn_grace_seconds: u64,
+    /// Drop stale conntrack entries of hotspot clients whenever the egress path changes.
+    pub flush_conntrack: bool,
+    /// Rewrite outgoing TTL of hotspot client packets to this value (needs xt_TTL). 0 = off.
+    pub ttl_fix: u8,
+    /// Show live status in the KernelSU / Magisk module list (module.prop description).
+    pub module_status: bool,
     pub dns: DnsConfig,
     pub log_level: String,
 }
@@ -64,6 +83,11 @@ impl Default for Config {
             downstream_include: Vec::new(),
             downstream_exclude: Vec::new(),
             blocked_macs: Vec::new(),
+            bypass_macs: Vec::new(),
+            vpn_grace_seconds: DEFAULT_VPN_GRACE_SECONDS,
+            flush_conntrack: true,
+            ttl_fix: 0,
+            module_status: true,
             dns: DnsConfig::default(),
             log_level: "info".to_string(),
         }
@@ -120,6 +144,27 @@ impl Config {
         }
         macs.sort();
         self.blocked_macs = macs;
+
+        let mut bypass = Vec::with_capacity(self.bypass_macs.len());
+        for raw in &self.bypass_macs {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = normalize_mac(trimmed)?;
+            if !bypass.contains(&norm) {
+                bypass.push(norm);
+            }
+        }
+        bypass.sort();
+        self.bypass_macs = bypass;
+
+        if self.vpn_grace_seconds > MAX_VPN_GRACE_SECONDS {
+            self.vpn_grace_seconds = MAX_VPN_GRACE_SECONDS;
+        }
+        if self.dns.fake_ip_ttl > 3600 {
+            self.dns.fake_ip_ttl = 3600;
+        }
 
         if self.dns.timeout_ms == 0 {
             self.dns.timeout_ms = 3000;
@@ -341,6 +386,28 @@ mod tests {
         let mut bad4 = Config::default();
         bad4.upstream_interfaces = vec!["re:[invalid".into()];
         assert!(bad4.normalize_and_validate().is_err());
+    }
+
+    #[test]
+    fn legacy_config_without_new_fields_gets_defaults() {
+        let legacy = r#"{"enabled":true,"leak_protection":false,"ipv6_mode":"block","dns":{"enabled":true,"timeout_ms":3000}}"#;
+        let mut cfg: Config = serde_json::from_str(legacy).unwrap();
+        cfg.normalize_and_validate().unwrap();
+        assert_eq!(cfg.dns.fake_ip_ttl, DEFAULT_FAKE_IP_TTL);
+        assert_eq!(cfg.vpn_grace_seconds, DEFAULT_VPN_GRACE_SECONDS);
+        assert!(cfg.flush_conntrack);
+        assert!(cfg.module_status);
+        assert_eq!(cfg.ttl_fix, 0);
+        assert!(cfg.bypass_macs.is_empty());
+
+        let mut c2 = Config::default();
+        c2.bypass_macs = vec!["AA-BB-CC-DD-EE-01".into(), "aa:bb:cc:dd:ee:01".into()];
+        c2.vpn_grace_seconds = 999;
+        c2.dns.fake_ip_ttl = 99_999;
+        c2.normalize_and_validate().unwrap();
+        assert_eq!(c2.bypass_macs, vec!["aa:bb:cc:dd:ee:01"]);
+        assert_eq!(c2.vpn_grace_seconds, MAX_VPN_GRACE_SECONDS);
+        assert_eq!(c2.dns.fake_ip_ttl, 3600);
     }
 
     #[test]
